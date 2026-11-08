@@ -1,3 +1,6 @@
 # Enable the built-in certificate bundle for TLS server verification
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y
+
+# Home Assistant integration is enabled by default
+CONFIG_WATER_FEEDER_ENABLE_WIFI_MQTT=y

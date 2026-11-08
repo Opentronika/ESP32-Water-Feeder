@@ -1,41 +1,84 @@
-menu "Example Configuration"
+menu "Water Feeder Configuration"
 
-    choice EXAMPLE_CERT_VALIDATION
-        prompt "Certificate validation method"
-        default EXAMPLE_CERT_VALIDATE_BUNDLE
+    config WATER_FEEDER_ENABLE_WIFI_MQTT
+        bool "Enable Wi-Fi and MQTT (Home Assistant integration)"
+        default y
         help
-            Choose how the broker's TLS server certificate is validated.
-            - Certificate bundle (default).
-            - Embedded certificate
+            When disabled, the firmware only exercises the float sensor and the
+            relay. This is useful for bench testing without a network.
 
-        config EXAMPLE_CERT_VALIDATE_BUNDLE
-            bool "Certificate bundle"
+    config WATER_FEEDER_FLOATER_PIN
+        int "Float sensor GPIO"
+        default 12
+        range 0 39
+        help
+            GPIO connected to the float switch. The switch must close to GND
+            when the tank is full. The internal pull-up is enabled.
 
-        config EXAMPLE_CERT_VALIDATE_MOSQUITTO_CA
-            bool "Embedded Certificate"
+    config WATER_FEEDER_RELAY_PIN
+        int "Relay GPIO"
+        default 23
+        range 0 39
+        help
+            GPIO that drives the relay input. Do not use input-only pins
+            (GPIO 34-39 on the classic ESP32) for the relay.
 
-    endchoice
+    config WATER_FEEDER_CHECK_INTERVAL_MIN
+        int "Automatic check interval (minutes)"
+        default 30
+        range 1 1440
+        help
+            How often the float sensor is read and, if the tank is low, the
+            pump is started. The state is reported to Home Assistant on every
+            check.
 
-    config EXAMPLE_MQTT_BROKER_URI
+    config WATER_FEEDER_MAX_FILL_SECONDS
+        int "Maximum pump run time per fill (seconds)"
+        default 10
+        range 1 600
+        help
+            Safety limit. The pump is stopped when the float reports full or
+            after this many seconds, whichever comes first.
+
+    config WATER_FEEDER_MQTT_BROKER_URI
         string "MQTT broker URI"
-        default "mqtts://test.mosquitto.org:8886"
-        default "mqtts://test.mosquitto.org:8883" if EXAMPLE_CERT_VALIDATE_MOSQUITTO_CA
+        default "mqtt://192.168.1.10:1883"
         help
-            URI to the MQTT broker.
-            When using the example broker the port must be set to 8883 if testing
-            embedded certificate
+            URI of the MQTT broker.
+              Plain local broker: mqtt://192.168.1.10:1883
+              TLS broker:         mqtts://192.168.1.10:8883
+            Use the broker's IP address, not a .local mDNS name, unless mDNS
+            resolution is configured on the ESP32.
 
-    config EXAMPLE_BROKER_CERTIFICATE_OVERRIDE
-        string "Broker certificate override (PEM body)"
+    config WATER_FEEDER_MQTT_USERNAME
+        string "MQTT username (empty for anonymous)"
         default ""
-        help
-            Optional: override server certificate by embedding a PEM constructed
-            from this base64 body. Leave empty to use the certificate bundle or the
-            embedded Mosquitto CA. Provide only the base64 payload without the
-            BEGIN/END markers.
 
-    config EXAMPLE_BROKER_CERTIFICATE_OVERRIDDEN
-        bool
-        default y if EXAMPLE_BROKER_CERTIFICATE_OVERRIDE != ""
+    config WATER_FEEDER_MQTT_PASSWORD
+        string "MQTT password (empty for anonymous)"
+        default ""
+
+    config WATER_FEEDER_MQTT_BASE_TOPIC
+        string "MQTT base topic"
+        default "water_feeder"
+        help
+            All state and command topics are derived from this value. Use a
+            different topic for every feeder. Keep it alphanumeric plus
+            underscores, because it is also used as the Home Assistant device
+            identifier and in unique IDs.
+
+    config WATER_FEEDER_HA_DISCOVERY_PREFIX
+        string "Home Assistant discovery prefix"
+        default "homeassistant"
+        help
+            Must match the discovery prefix configured in the Home Assistant
+            MQTT integration (default: homeassistant).
+
+    config WATER_FEEDER_DEVICE_NAME
+        string "Device name in Home Assistant"
+        default "Water Feeder"
+        help
+            Friendly name of the device shown in Home Assistant. Avoid double
+            quotes in this value.
 
 endmenu
