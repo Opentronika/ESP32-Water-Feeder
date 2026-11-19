@@ -2,6 +2,9 @@
 # in this exact order for cmake to work correctly
 cmake_minimum_required(VERSION 3.22)
 
+# Firmware version reported to Home Assistant and embedded in the app image.
+# Bump this for every OTA release (for example 1.1.0, 1.2.0, ...).
+set(PROJECT_VER "1.1.0")
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 # "Trim" the build. Include the minimal set of components, main, and anything it depends on.
@@ -41,6 +44,14 @@ if(NOT WF_WIFI_RESULT EQUAL 0)
         "Could not generate Wi-Fi configuration:\n"
         "${WF_WIFI_ERROR}${WF_WIFI_OUTPUT}")
 endif()
+
+# ---------------------------------------------------------------------------
+# Generate main/firmware_version.h from PROJECT_VER so the version reported to
+# Home Assistant and the version stored in the application image never drift.
+# ---------------------------------------------------------------------------
+set(WF_VERSION_TEMPLATE "${CMAKE_CURRENT_LIST_DIR}/main/firmware_version.h.in")
+set(WF_VERSION_HEADER "${CMAKE_CURRENT_LIST_DIR}/main/firmware_version.h")
+configure_file("${WF_VERSION_TEMPLATE}" "${WF_VERSION_HEADER}" @ONLY)
 
 # TODO IDF-15784: remove
 # mqtt upstream sets locals without reading them; silence -Wunused-but-set-variable

@@ -17,6 +17,7 @@
  * Home Assistant entities are created automatically through MQTT discovery.
  */
 
+#include <ctype.h>
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -33,14 +34,20 @@
 #include "nvs_flash.h"
 #include "sdkconfig.h"
 
+#include "esp_app_desc.h"
 #include "esp_crt_bundle.h"
+#include "esp_http_client.h"
+#include "esp_https_ota.h"
+#include "esp_ota_ops.h"
 #include "mqtt_client.h"
 
-#include "wifi_config.h" /* generated from .env by the build */
+#include "firmware_version.h" /* generated from PROJECT_VER by the build */
+#include "wifi_config.h"      /* generated from .env by the build */
 
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 static const char *TAG = "water_feeder";
@@ -69,9 +76,17 @@ static const char *TAG = "water_feeder";
 #define WF_AVAIL_TOPIC      WF_BASE_TOPIC "/availability"
 #define WF_CMD_PREFIX       WF_BASE_TOPIC "/cmd/"
 
+/* OTA topics. The update/status state is retained so Home Assistant can
+ * restore it after a restart. */
+#define WF_OTA_STATE_TOPIC   WF_BASE_TOPIC "/ota/state"
+#define WF_OTA_STATUS_TOPIC  WF_BASE_TOPIC "/ota/status"
+#define WF_OTA_MANIFEST_TOPIC WF_BASE_TOPIC "/ota/manifest_url"
+#define WF_OTA_CMD           WF_CMD_PREFIX "ota"
+#define WF_OTA_CHECK_CMD     WF_CMD_PREFIX "ota_check"
+#define WF_OTA_MANIFEST_CMD  WF_CMD_PREFIX "ota_manifest"
+
 #define WF_DISCOVERY_PREFIX CONFIG_WATER_FEEDER_HA_DISCOVERY_PREFIX
 #define WF_DEVICE_NAME      CONFIG_WATER_FEEDER_DEVICE_NAME
-#define WF_SW_VERSION       "1.0.0"
 
 #define WF_DEVICE_JSON                                                        \
     "{\"identifiers\":[\"" WF_BASE_TOPIC "\"],"                               \
@@ -109,6 +124,12 @@ static const TickType_t fill_time_tick = pdMS_TO_TICKS(1000); /* 1 second */
 
 static EventGroupHandle_t s_events;
 
+/* OTA work is handled by its own task so a download never blocks the feeder
+ * task or the MQTT event handler. */
+#define WF_OTA_CHECK_BIT   (1U << 0)
+#define WF_OTA_INSTALL_BIT (1U << 1)
+#define WF_OTA_ALL_BITS    (WF_OTA_CHECK_BIT | WF_OTA_INSTALL_BIT)
+
 /* -------------------------------------------------------------------------
  * State reported to Home Assistant
  * ---------------------------------------------------------------------- */
@@ -133,6 +154,31 @@ static feeder_state_t s_state;
 static bool s_pump_on = false;
 static esp_mqtt_client_handle_t s_mqtt_client = NULL;
 static volatile bool s_mqtt_connected = false;
+
+/* -------------------------------------------------------------------------
+ * OTA state
+ * ---------------------------------------------------------------------- */
+#ifdef CONFIG_WATER_FEEDER_ENABLE_OTA
+
+#define WF_OTA_URL_MAX    512
+#define WF_OTA_VERSION_MAX 64
+#define WF_OTA_TEXT_MAX   256
+
+static EventGroupHandle_t s_ota_events;
+static SemaphoreHandle_t s_ota_mutex;
+
+static char s_ota_manifest_url[WF_OTA_URL_MAX];
+static char s_ota_image_url[WF_OTA_URL_MAX];
+static char s_ota_latest_version[WF_OTA_VERSION_MAX];
+static char s_ota_release_url[WF_OTA_TEXT_MAX];
+static char s_ota_release_summary[WF_OTA_TEXT_MAX];
+
+static volatile bool s_ota_in_progress = false;
+static volatile int s_ota_progress_percent = -1;
+
+#define WF_NVS_KEY_OTA_MANIFEST "ota_manifest"
+
+#endif /* CONFIG_WATER_FEEDER_ENABLE_OTA */
 
 /* -------------------------------------------------------------------------
  * NVS persistence for the fill statistics
@@ -323,6 +369,738 @@ static void publish_state(void)
 }
 
 /* -------------------------------------------------------------------------
+ * OTA updates
+ *
+ * The device fetches a small JSON manifest over HTTP(S):
+ *
+ *   {
+ *     "version": "1.1.0",
+ *     "url": "https://example.com/water_feeder.bin",
+ *     "release_url": "https://example.com/releases/1.1.0",
+ *     "release_summary": "Short changelog"
+ *   }
+ *
+ * The manifest URL is configured from Home Assistant (or MQTT) and stored in
+ * NVS. Installing is either triggered by the HA update entity
+ * (<base>/cmd/ota with payload "install") or by publishing an image URL to the
+ * same topic. The image is streamed into the passive OTA slot, validated by
+ * the IDF OTA layer, and then selected for the next boot.
+ * ---------------------------------------------------------------------- */
+#ifdef CONFIG_WATER_FEEDER_ENABLE_OTA
+
+static void json_escape(const char *src, char *dst, size_t dst_len)
+{
+    if (dst_len == 0) {
+        return;
+    }
+
+    size_t out = 0;
+    for (size_t i = 0; src != NULL && src[i] != '\0' && out + 1 < dst_len; i++) {
+        unsigned char c = (unsigned char)src[i];
+
+        if (c == '"' || c == '\\') {
+            if (out + 2 >= dst_len) {
+                break;
+            }
+            dst[out++] = '\\';
+            dst[out++] = (char)c;
+        } else if (c == '\n' || c == '\r' || c == '\t') {
+            if (out + 2 >= dst_len) {
+                break;
+            }
+            dst[out++] = '\\';
+            dst[out++] = (c == '\n') ? 'n' : (c == '\r') ? 'r' : 't';
+        } else if (c < 0x20) {
+            if (out + 6 >= dst_len) {
+                break;
+            }
+            int written = snprintf(dst + out, dst_len - out, "\\u%04x", c);
+            if (written < 0 || (size_t)written >= dst_len - out) {
+                break;
+            }
+            out += (size_t)written;
+        } else {
+            dst[out++] = (char)c;
+        }
+    }
+    dst[out] = '\0';
+}
+
+/* Minimal extractor for the flat string keys used by our manifest. It is not
+ * a general JSON parser; keeping it here avoids an extra component dependency
+ * for a file that is fully controlled by the firmware author. */
+static bool json_get_string(const char *json, const char *key, char *out,
+                            size_t out_len)
+{
+    if (json == NULL || key == NULL || out == NULL || out_len == 0) {
+        return false;
+    }
+
+    char pattern[64];
+    int pattern_len = snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    if (pattern_len < 0 || (size_t)pattern_len >= sizeof(pattern)) {
+        return false;
+    }
+
+    const char *p = strstr(json, pattern);
+    if (p == NULL) {
+        return false;
+    }
+    p += (size_t)pattern_len;
+
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        p++;
+    }
+    if (*p != ':') {
+        return false;
+    }
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        p++;
+    }
+    if (*p != '"') {
+        return false;
+    }
+    p++;
+
+    size_t n = 0;
+    while (*p != '\0' && *p != '"') {
+        char c = *p++;
+
+        if (c == '\\') {
+            char escaped = *p++;
+            switch (escaped) {
+            case '"':
+                c = '"';
+                break;
+            case '\\':
+                c = '\\';
+                break;
+            case '/':
+                c = '/';
+                break;
+            case 'n':
+                c = '\n';
+                break;
+            case 'r':
+                c = '\r';
+                break;
+            case 't':
+                c = '\t';
+                break;
+            case 'u':
+                /* Manifest text is ASCII; skip the four hex digits. */
+                if (p[0] != '\0' && p[1] != '\0' && p[2] != '\0' && p[3] != '\0') {
+                    p += 4;
+                    c = '?';
+                } else {
+                    return false;
+                }
+                break;
+            default:
+                c = escaped;
+                break;
+            }
+        }
+
+        if (n + 1 >= out_len) {
+            return false;
+        }
+        out[n++] = c;
+    }
+
+    if (*p != '"') {
+        return false;
+    }
+    out[n] = '\0';
+    return true;
+}
+
+static bool url_is_http(const char *url)
+{
+    return url != NULL &&
+           (strncmp(url, "http://", 7) == 0 ||
+            strncmp(url, "https://", 8) == 0);
+}
+
+static bool ota_trim_copy(char *dst, size_t dst_len, const char *src, int src_len)
+{
+    if (dst == NULL || dst_len == 0) {
+        return false;
+    }
+    dst[0] = '\0';
+    if (src == NULL || src_len <= 0) {
+        return true;
+    }
+
+    size_t start = 0;
+    size_t end = (size_t)src_len;
+    while (start < end && isspace((unsigned char)src[start])) {
+        start++;
+    }
+    while (end > start && isspace((unsigned char)src[end - 1])) {
+        end--;
+    }
+
+    size_t len = end - start;
+    if (len >= dst_len) {
+        return false;
+    }
+    memcpy(dst, src + start, len);
+    dst[len] = '\0';
+    return true;
+}
+
+static bool ota_get_manifest_url(char *dst, size_t dst_len)
+{
+    bool found = false;
+    if (s_ota_mutex != NULL &&
+        xSemaphoreTake(s_ota_mutex, portMAX_DELAY) == pdTRUE) {
+        if (s_ota_manifest_url[0] != '\0') {
+            snprintf(dst, dst_len, "%s", s_ota_manifest_url);
+            found = true;
+        }
+        xSemaphoreGive(s_ota_mutex);
+    }
+    if (!found) {
+        dst[0] = '\0';
+    }
+    return found;
+}
+
+static bool ota_get_image_url(char *dst, size_t dst_len)
+{
+    bool found = false;
+    if (s_ota_mutex != NULL &&
+        xSemaphoreTake(s_ota_mutex, portMAX_DELAY) == pdTRUE) {
+        if (s_ota_image_url[0] != '\0') {
+            snprintf(dst, dst_len, "%s", s_ota_image_url);
+            found = true;
+        }
+        xSemaphoreGive(s_ota_mutex);
+    }
+    if (!found) {
+        dst[0] = '\0';
+    }
+    return found;
+}
+
+static void save_ota_config(const char *manifest_url)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(WF_NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Could not open NVS to save OTA URL (%s)",
+                 esp_err_to_name(err));
+        return;
+    }
+
+    if (manifest_url[0] != '\0') {
+        err = nvs_set_str(handle, WF_NVS_KEY_OTA_MANIFEST, manifest_url);
+    } else {
+        err = nvs_erase_key(handle, WF_NVS_KEY_OTA_MANIFEST);
+        if (err == ESP_ERR_NVS_NOT_FOUND) {
+            err = ESP_OK;
+        }
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Could not save OTA URL to NVS (%s)",
+                 esp_err_to_name(err));
+    }
+    nvs_close(handle);
+}
+
+static void load_ota_config(void)
+{
+    s_ota_manifest_url[0] = '\0';
+
+    nvs_handle_t handle;
+    if (nvs_open(WF_NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) {
+        return;
+    }
+
+    size_t len = sizeof(s_ota_manifest_url);
+    if (nvs_get_str(handle, WF_NVS_KEY_OTA_MANIFEST, s_ota_manifest_url,
+                    &len) != ESP_OK) {
+        s_ota_manifest_url[0] = '\0';
+    }
+    nvs_close(handle);
+}
+
+static void publish_ota_status(const char *status)
+{
+    ESP_LOGI(TAG, "OTA: %s", status);
+    if (s_mqtt_client != NULL && s_mqtt_connected) {
+        esp_mqtt_client_publish(s_mqtt_client, WF_OTA_STATUS_TOPIC, status, 0,
+                                1, 1);
+    }
+}
+
+static void publish_ota_config(void)
+{
+    char manifest_url[WF_OTA_URL_MAX];
+    ota_get_manifest_url(manifest_url, sizeof(manifest_url));
+
+    if (s_mqtt_client != NULL && s_mqtt_connected) {
+        esp_mqtt_client_publish(s_mqtt_client, WF_OTA_MANIFEST_TOPIC,
+                                manifest_url, 0, 1, 1);
+    }
+}
+
+static void publish_ota_state(void)
+{
+    if (s_mqtt_client == NULL || !s_mqtt_connected) {
+        return;
+    }
+
+    char latest_version[WF_OTA_VERSION_MAX] = {0};
+    char release_url[WF_OTA_TEXT_MAX] = {0};
+    char release_summary[WF_OTA_TEXT_MAX] = {0};
+
+    if (s_ota_mutex != NULL &&
+        xSemaphoreTake(s_ota_mutex, portMAX_DELAY) == pdTRUE) {
+        snprintf(latest_version, sizeof(latest_version), "%s",
+                 s_ota_latest_version);
+        snprintf(release_url, sizeof(release_url), "%s", s_ota_release_url);
+        snprintf(release_summary, sizeof(release_summary), "%s",
+                 s_ota_release_summary);
+        xSemaphoreGive(s_ota_mutex);
+    }
+
+    const char *installed = esp_app_get_description()->version;
+    if (latest_version[0] == '\0') {
+        snprintf(latest_version, sizeof(latest_version), "%s", installed);
+    }
+
+    char installed_esc[WF_OTA_VERSION_MAX * 2];
+    char latest_esc[WF_OTA_VERSION_MAX * 2];
+    char release_url_esc[WF_OTA_TEXT_MAX * 2];
+    char summary_esc[WF_OTA_TEXT_MAX * 2];
+    json_escape(installed, installed_esc, sizeof(installed_esc));
+    json_escape(latest_version, latest_esc, sizeof(latest_esc));
+    json_escape(release_url, release_url_esc, sizeof(release_url_esc));
+    json_escape(release_summary, summary_esc, sizeof(summary_esc));
+
+    char percent[16];
+    if (s_ota_progress_percent >= 0) {
+        snprintf(percent, sizeof(percent), "%d", s_ota_progress_percent);
+    } else {
+        snprintf(percent, sizeof(percent), "null");
+    }
+
+    /* Build the JSON directly in one buffer. This runs on the MQTT task, so
+     * avoid extra full-size stack buffers. */
+    char payload[1600];
+    int written = snprintf(payload, sizeof(payload),
+                           "{\"installed_version\":\"%s\","
+                           "\"latest_version\":\"%s\","
+                           "\"title\":\"Water Feeder firmware\",",
+                           installed_esc, latest_esc);
+    size_t used = (written > 0) ? (size_t)written : 0;
+    if (used >= sizeof(payload)) {
+        used = sizeof(payload) - 1;
+    }
+
+    if (release_url_esc[0] != '\0') {
+        written = snprintf(payload + used, sizeof(payload) - used,
+                           "\"release_url\":\"%s\",", release_url_esc);
+        if (written < 0 || (size_t)written >= sizeof(payload) - used) {
+            payload[used] = '\0';
+        } else {
+            used += (size_t)written;
+        }
+    }
+
+    if (summary_esc[0] != '\0' && used < sizeof(payload)) {
+        written = snprintf(payload + used, sizeof(payload) - used,
+                           "\"release_summary\":\"%s\",", summary_esc);
+        if (written < 0 || (size_t)written >= sizeof(payload) - used) {
+            payload[used] = '\0';
+        } else {
+            used += (size_t)written;
+        }
+    }
+
+    snprintf(payload + used, sizeof(payload) - used,
+             "\"in_progress\":%s,\"update_percentage\":%s}",
+             js_bool(s_ota_in_progress), percent);
+
+    esp_mqtt_client_publish(s_mqtt_client, WF_OTA_STATE_TOPIC, payload, 0, 1, 1);
+}
+
+static void ota_set_manifest_url(const char *data, int data_len)
+{
+    char manifest_url[WF_OTA_URL_MAX];
+    if (!ota_trim_copy(manifest_url, sizeof(manifest_url), data, data_len)) {
+        publish_ota_status("manifest_url_too_long");
+        return;
+    }
+    if (manifest_url[0] != '\0' && !url_is_http(manifest_url)) {
+        publish_ota_status("manifest_url_invalid");
+        return;
+    }
+
+    if (s_ota_mutex != NULL &&
+        xSemaphoreTake(s_ota_mutex, portMAX_DELAY) == pdTRUE) {
+        snprintf(s_ota_manifest_url, sizeof(s_ota_manifest_url), "%s",
+                 manifest_url);
+        /* The old manifest's image/version no longer applies. */
+        s_ota_image_url[0] = '\0';
+        s_ota_latest_version[0] = '\0';
+        s_ota_release_url[0] = '\0';
+        s_ota_release_summary[0] = '\0';
+        xSemaphoreGive(s_ota_mutex);
+    }
+
+    save_ota_config(manifest_url);
+    publish_ota_config();
+    publish_ota_state();
+
+    if (manifest_url[0] != '\0') {
+        xEventGroupSetBits(s_ota_events, WF_OTA_CHECK_BIT);
+    } else {
+        publish_ota_status("idle");
+    }
+}
+
+static void ota_request_install(const char *data, int data_len)
+{
+    char image_url[WF_OTA_URL_MAX];
+    if (!ota_trim_copy(image_url, sizeof(image_url), data, data_len)) {
+        publish_ota_status("image_url_too_long");
+        return;
+    }
+
+    if (image_url[0] != '\0' && strcmp(image_url, "install") != 0) {
+        if (!url_is_http(image_url)) {
+            publish_ota_status("image_url_invalid");
+            return;
+        }
+        if (s_ota_mutex != NULL &&
+            xSemaphoreTake(s_ota_mutex, portMAX_DELAY) == pdTRUE) {
+            snprintf(s_ota_image_url, sizeof(s_ota_image_url), "%s",
+                     image_url);
+            xSemaphoreGive(s_ota_mutex);
+        }
+    } else if (!ota_get_image_url(image_url, sizeof(image_url))) {
+        publish_ota_status("no_image_url");
+        return;
+    }
+
+    ESP_LOGI(TAG, "OTA install queued for %s", image_url);
+    publish_ota_status("queued");
+    xEventGroupSetBits(s_ota_events, WF_OTA_INSTALL_BIT);
+}
+
+static esp_err_t ota_fetch_manifest(void)
+{
+    char manifest_url[WF_OTA_URL_MAX];
+    if (!ota_get_manifest_url(manifest_url, sizeof(manifest_url))) {
+        publish_ota_status("no_manifest_url");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (strncmp(manifest_url, "http://", 7) == 0) {
+        ESP_LOGW(TAG, "OTA: manifest uses plain HTTP (use HTTPS in production)");
+    }
+
+    publish_ota_status("checking");
+
+    esp_http_client_config_t http_config = {
+        .url = manifest_url,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .timeout_ms = 15000,
+        .buffer_size = 2048,
+        .buffer_size_tx = 1024,
+        .user_agent = "water_feeder/" WF_SW_VERSION,
+    };
+
+    esp_http_client_handle_t client = esp_http_client_init(&http_config);
+    if (client == NULL) {
+        publish_ota_status("manifest_failed: no memory");
+        return ESP_ERR_NO_MEM;
+    }
+
+    esp_err_t err = esp_http_client_open(client, 0);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "OTA manifest open failed: %s", esp_err_to_name(err));
+        esp_http_client_cleanup(client);
+        publish_ota_status("manifest_failed: connect");
+        return err;
+    }
+
+    int64_t content_length = esp_http_client_fetch_headers(client);
+    int status_code = esp_http_client_get_status_code(client);
+    if (status_code != 200) {
+        ESP_LOGE(TAG, "OTA manifest HTTP status %d", status_code);
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        char status[48];
+        snprintf(status, sizeof(status), "manifest_failed: HTTP %d",
+                 status_code);
+        publish_ota_status(status);
+        return ESP_FAIL;
+    }
+
+    char body[2048];
+    if (content_length >= (int64_t)sizeof(body)) {
+        ESP_LOGE(TAG, "OTA manifest too large (%lld bytes)",
+                 (long long)content_length);
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        publish_ota_status("manifest_failed: too large");
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    int total = 0;
+    while (total < (int)sizeof(body) - 1) {
+        int read = esp_http_client_read(client, body + total,
+                                        (int)sizeof(body) - 1 - total);
+        if (read < 0) {
+            err = ESP_FAIL;
+            break;
+        }
+        if (read == 0) {
+            break;
+        }
+        total += read;
+    }
+    body[total] = '\0';
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+
+    if (err != ESP_OK) {
+        publish_ota_status("manifest_failed: read");
+        return err;
+    }
+    if (content_length > 0 && total < (int)content_length) {
+        publish_ota_status("manifest_failed: truncated");
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    char version[WF_OTA_VERSION_MAX] = {0};
+    char image_url[WF_OTA_URL_MAX] = {0};
+    char release_url[WF_OTA_TEXT_MAX] = {0};
+    char release_summary[WF_OTA_TEXT_MAX] = {0};
+
+    if (!json_get_string(body, "version", version, sizeof(version)) ||
+        version[0] == '\0') {
+        publish_ota_status("manifest_failed: version");
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!json_get_string(body, "url", image_url, sizeof(image_url)) ||
+        !url_is_http(image_url)) {
+        publish_ota_status("manifest_failed: url");
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!json_get_string(body, "release_url", release_url,
+                         sizeof(release_url))) {
+        release_url[0] = '\0';
+    }
+    if (!json_get_string(body, "release_summary", release_summary,
+                         sizeof(release_summary))) {
+        release_summary[0] = '\0';
+    }
+
+    if (s_ota_mutex != NULL &&
+        xSemaphoreTake(s_ota_mutex, portMAX_DELAY) == pdTRUE) {
+        snprintf(s_ota_latest_version, sizeof(s_ota_latest_version), "%s",
+                 version);
+        snprintf(s_ota_image_url, sizeof(s_ota_image_url), "%s", image_url);
+        snprintf(s_ota_release_url, sizeof(s_ota_release_url), "%s",
+                 release_url);
+        snprintf(s_ota_release_summary, sizeof(s_ota_release_summary), "%s",
+                 release_summary);
+        xSemaphoreGive(s_ota_mutex);
+    }
+
+    const char *installed = esp_app_get_description()->version;
+    if (strcmp(version, installed) == 0) {
+        publish_ota_status("up_to_date");
+    } else {
+        char status[96];
+        snprintf(status, sizeof(status), "update_available: %s", version);
+        publish_ota_status(status);
+    }
+    publish_ota_state();
+
+    ESP_LOGI(TAG, "OTA manifest OK: version %s -> %s", installed, image_url);
+    return ESP_OK;
+}
+
+static void ota_perform(const char *image_url)
+{
+    if (image_url == NULL || image_url[0] == '\0') {
+        publish_ota_status("no_image_url");
+        return;
+    }
+    if (s_ota_in_progress) {
+        publish_ota_status("busy");
+        return;
+    }
+
+    s_ota_in_progress = true;
+    s_ota_progress_percent = 0;
+
+    if (s_state.filling) {
+        s_ota_in_progress = false;
+        s_ota_progress_percent = -1;
+        publish_ota_status("busy: filling");
+        return;
+    }
+
+    if (strncmp(image_url, "http://", 7) == 0) {
+        ESP_LOGW(TAG, "OTA: image uses plain HTTP (use HTTPS in production)");
+    }
+
+    ESP_LOGI(TAG, "OTA: downloading %s", image_url);
+    publish_ota_status("downloading");
+    publish_ota_state();
+
+    esp_http_client_config_t http_config = {
+        .url = image_url,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .timeout_ms = 30000,
+        .buffer_size = 4096,
+        .buffer_size_tx = 1024,
+        .keep_alive_enable = true,
+        .user_agent = "water_feeder/" WF_SW_VERSION,
+    };
+    esp_https_ota_config_t ota_config = {
+        .http_config = &http_config,
+        .bulk_flash_erase = false,
+    };
+
+    esp_https_ota_handle_t handle = NULL;
+    esp_err_t err = esp_https_ota_begin(&ota_config, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "OTA begin failed: %s", esp_err_to_name(err));
+        goto fail;
+    }
+
+    esp_app_desc_t new_app;
+    if (esp_https_ota_get_img_desc(handle, &new_app) == ESP_OK) {
+        ESP_LOGI(TAG, "OTA: image version %s", new_app.version);
+        if (strcmp(new_app.version, esp_app_get_description()->version) == 0) {
+            ESP_LOGW(TAG, "OTA: image has the same version as the running app");
+        }
+    }
+
+    for (;;) {
+        err = esp_https_ota_perform(handle);
+        if (err != ESP_ERR_HTTPS_OTA_IN_PROGRESS) {
+            break;
+        }
+
+        int total = esp_https_ota_get_image_size(handle);
+        int written = esp_https_ota_get_image_len_read(handle);
+        if (total > 0 && written >= 0) {
+            int percent = (int)(((int64_t)written * 100) / total);
+            if (percent > 99) {
+                percent = 99;
+            }
+            if (percent != s_ota_progress_percent &&
+                (s_ota_progress_percent < 0 ||
+                 percent / 5 != s_ota_progress_percent / 5)) {
+                s_ota_progress_percent = percent;
+                publish_ota_state();
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+
+    if (err == ESP_OK && esp_https_ota_is_complete_data_received(handle)) {
+        err = esp_https_ota_finish(handle);
+        handle = NULL;
+        if (err == ESP_OK) {
+            s_ota_progress_percent = 100;
+            publish_ota_state();
+            publish_ota_status("success_rebooting");
+            ESP_LOGI(TAG, "OTA complete, rebooting into the new image");
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            publish_availability(false);
+            vTaskDelay(pdMS_TO_TICKS(500));
+            esp_restart();
+        }
+    } else {
+        if (err == ESP_OK) {
+            err = ESP_FAIL;
+        }
+    }
+
+fail:
+    if (handle != NULL) {
+        esp_https_ota_abort(handle);
+        handle = NULL;
+    }
+    s_ota_in_progress = false;
+    s_ota_progress_percent = -1;
+
+    char status[96];
+    snprintf(status, sizeof(status), "failed: %s", esp_err_to_name(err));
+    publish_ota_status(status);
+    publish_ota_state();
+}
+
+static void ota_task(void *pvParameters)
+{
+    (void)pvParameters;
+
+    const TickType_t check_interval = pdMS_TO_TICKS(
+        (uint32_t)CONFIG_WATER_FEEDER_OTA_CHECK_INTERVAL_HOURS * 3600U * 1000U);
+
+    for (;;) {
+        EventBits_t bits = xEventGroupWaitBits(s_ota_events, WF_OTA_ALL_BITS,
+                                               pdTRUE, pdFALSE, check_interval);
+
+        if (bits == 0) {
+            char manifest_url[WF_OTA_URL_MAX];
+            if (s_mqtt_connected &&
+                ota_get_manifest_url(manifest_url, sizeof(manifest_url))) {
+                ota_fetch_manifest();
+            }
+            continue;
+        }
+
+        if (bits & WF_OTA_CHECK_BIT) {
+            if (s_mqtt_connected) {
+                ota_fetch_manifest();
+            } else {
+                ESP_LOGW(TAG, "OTA check skipped: MQTT is offline");
+            }
+        }
+
+        if (bits & WF_OTA_INSTALL_BIT) {
+            char image_url[WF_OTA_URL_MAX];
+            if (ota_get_image_url(image_url, sizeof(image_url))) {
+                ota_perform(image_url);
+            } else {
+                publish_ota_status("no_image_url");
+            }
+        }
+    }
+}
+
+/* If rollback is configured for application-controlled confirmation, confirm
+ * the running image here. With the default automatic confirmation this is a
+ * no-op. */
+static void ota_confirm_running_app(void)
+{
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    esp_ota_img_states_t state;
+    if (running != NULL &&
+        esp_ota_get_state_partition(running, &state) == ESP_OK &&
+        state == ESP_OTA_IMG_PENDING_VERIFY) {
+        ESP_LOGI(TAG, "OTA image pending verification; marking it valid");
+        esp_ota_mark_app_valid_cancel_rollback();
+    }
+}
+
+#endif /* CONFIG_WATER_FEEDER_ENABLE_OTA */
+
+/* -------------------------------------------------------------------------
  * Feeder logic
  * ---------------------------------------------------------------------- */
 static void refresh_state(void)
@@ -335,6 +1113,14 @@ static void refresh_state(void)
 
 static void do_fill(const char *reason)
 {
+#ifdef CONFIG_WATER_FEEDER_ENABLE_OTA
+    if (s_ota_in_progress) {
+        ESP_LOGW(TAG, "%s fill ignored: OTA update in progress", reason);
+        publish_state();
+        return;
+    }
+#endif
+
     s_state.water_full = is_full();
 
     if (s_state.water_full) {
@@ -481,6 +1267,26 @@ static void handle_command(const char *topic, int topic_len, const char *data,
         bit = WF_CMD_RESTART_BIT;
         action = "restart";
     }
+
+#ifdef CONFIG_WATER_FEEDER_ENABLE_OTA
+    if (topic_is(topic, topic_len, WF_OTA_MANIFEST_CMD)) {
+        ESP_LOGI(TAG, "MQTT command 'ota_manifest' (payload: %.*s)", data_len,
+                 data != NULL ? data : "");
+        ota_set_manifest_url(data, data_len);
+        return;
+    }
+    if (topic_is(topic, topic_len, WF_OTA_CHECK_CMD)) {
+        ESP_LOGI(TAG, "MQTT command 'ota_check'");
+        xEventGroupSetBits(s_ota_events, WF_OTA_CHECK_BIT);
+        return;
+    }
+    if (topic_is(topic, topic_len, WF_OTA_CMD)) {
+        ESP_LOGI(TAG, "MQTT command 'ota' (payload: %.*s)", data_len,
+                 data != NULL ? data : "");
+        ota_request_install(data, data_len);
+        return;
+    }
+#endif /* CONFIG_WATER_FEEDER_ENABLE_OTA */
 
     if (bit == 0) {
         ESP_LOGW(TAG, "Unknown MQTT command topic: %.*s", topic_len, topic);
@@ -680,6 +1486,66 @@ static void publish_discovery(void)
              "\"device\":" WF_DEVICE_JSON "}");
     publish_discovery_config("button", "restart", payload);
 
+#ifdef CONFIG_WATER_FEEDER_ENABLE_OTA
+    /* Update entity: shows installed/latest version and starts the install. */
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"Firmware\","
+             "\"unique_id\":\"" WF_BASE_TOPIC "_firmware_update\","
+             "\"default_entity_id\":\"update." WF_BASE_TOPIC "_firmware\","
+             "\"state_topic\":\"" WF_OTA_STATE_TOPIC "\","
+             "\"device_class\":\"firmware\","
+             "\"command_topic\":\"" WF_OTA_CMD "\","
+             "\"payload_install\":\"install\","
+             "\"title\":\"Water Feeder firmware\","
+             "\"icon\":\"mdi:package-up\","
+             WF_AVAILABILITY_JSON
+             WF_ORIGIN_JSON
+             "\"device\":" WF_DEVICE_JSON "}");
+    publish_discovery_config("update", "firmware", payload);
+
+    /* Text entity: where the JSON manifest lives. */
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"OTA manifest URL\","
+             "\"unique_id\":\"" WF_BASE_TOPIC "_ota_manifest_url\","
+             "\"default_entity_id\":\"text." WF_BASE_TOPIC "_ota_manifest_url\","
+             "\"command_topic\":\"" WF_OTA_MANIFEST_CMD "\","
+             "\"state_topic\":\"" WF_OTA_MANIFEST_TOPIC "\","
+             "\"max\":512,"
+             "\"icon\":\"mdi:link-variant\","
+             "\"entity_category\":\"config\","
+             WF_AVAILABILITY_JSON
+             WF_ORIGIN_JSON
+             "\"device\":" WF_DEVICE_JSON "}");
+    publish_discovery_config("text", "ota_manifest_url", payload);
+
+    /* Button: refresh the manifest now. */
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"Check for update\","
+             "\"unique_id\":\"" WF_BASE_TOPIC "_ota_check\","
+             "\"default_entity_id\":\"button." WF_BASE_TOPIC "_ota_check\","
+             "\"command_topic\":\"" WF_OTA_CHECK_CMD "\","
+             "\"payload_press\":\"PRESS\","
+             "\"icon\":\"mdi:cloud-refresh\","
+             "\"entity_category\":\"config\","
+             WF_AVAILABILITY_JSON
+             WF_ORIGIN_JSON
+             "\"device\":" WF_DEVICE_JSON "}");
+    publish_discovery_config("button", "ota_check", payload);
+
+    /* Diagnostic sensor: human-readable OTA state. */
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"OTA status\","
+             "\"unique_id\":\"" WF_BASE_TOPIC "_ota_status\","
+             "\"default_entity_id\":\"sensor." WF_BASE_TOPIC "_ota_status\","
+             "\"state_topic\":\"" WF_OTA_STATUS_TOPIC "\","
+             "\"icon\":\"mdi:cloud-download\","
+             "\"entity_category\":\"diagnostic\","
+             WF_AVAILABILITY_JSON
+             WF_ORIGIN_JSON
+             "\"device\":" WF_DEVICE_JSON "}");
+    publish_discovery_config("sensor", "ota_status", payload);
+#endif /* CONFIG_WATER_FEEDER_ENABLE_OTA */
+
     ESP_LOGI(TAG, "Home Assistant discovery published on '%s'", WF_DISCOVERY_PREFIX);
 }
 
@@ -698,6 +1564,17 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
         publish_availability(true);
         publish_discovery();
         esp_mqtt_client_subscribe(event->client, WF_CMD_PREFIX "#", 1);
+#ifdef CONFIG_WATER_FEEDER_ENABLE_OTA
+        publish_ota_config();
+        publish_ota_state();
+        publish_ota_status(s_ota_in_progress ? "downloading" : "idle");
+        if (!s_ota_in_progress) {
+            char manifest_url[WF_OTA_URL_MAX];
+            if (ota_get_manifest_url(manifest_url, sizeof(manifest_url))) {
+                xEventGroupSetBits(s_ota_events, WF_OTA_CHECK_BIT);
+            }
+        }
+#endif
         /* Ask the feeder task to publish the current state immediately. */
         xEventGroupSetBits(s_events, WF_CMD_REFRESH_BIT);
         break;
@@ -755,6 +1632,12 @@ static void mqtt_app_start(void)
                 .qos = 1,
                 .retain = 1,
             },
+        },
+        .task = {
+            /* Discovery and the OTA state JSON are published from the MQTT
+             * event handler, which runs on this task. Keep enough headroom
+             * for the largest payload plus the MQTT client internals. */
+            .stack_size = 12288,
         },
     };
 
@@ -823,6 +1706,7 @@ static void water_feeder_task(void *pvParameters)
 void app_main(void)
 {
     ESP_LOGI(TAG, "[APP] Startup..");
+    ESP_LOGI(TAG, "[APP] Firmware version: %s", WF_SW_VERSION);
     ESP_LOGI(TAG, "[APP] Free memory: %" PRIu32 " bytes", esp_get_free_heap_size());
     ESP_LOGI(TAG, "[APP] IDF version: %s", esp_get_idf_version());
 
@@ -839,11 +1723,27 @@ void app_main(void)
     ESP_ERROR_CHECK(err);
     load_statistics();
 
+#ifdef CONFIG_WATER_FEEDER_ENABLE_OTA
+    load_ota_config();
+    ota_confirm_running_app();
+#endif
+
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
     s_events = xEventGroupCreate();
     configASSERT(s_events != NULL);
+
+#ifdef CONFIG_WATER_FEEDER_ENABLE_OTA
+    s_ota_events = xEventGroupCreate();
+    configASSERT(s_ota_events != NULL);
+    s_ota_mutex = xSemaphoreCreateMutex();
+    configASSERT(s_ota_mutex != NULL);
+
+    BaseType_t ota_created =
+        xTaskCreate(ota_task, "ota", 12288, NULL, 4, NULL);
+    configASSERT(ota_created == pdPASS);
+#endif
 
     /* Start the feeder before connecting to Wi-Fi so a low tank is filled even
      * when the network or broker is unavailable. */

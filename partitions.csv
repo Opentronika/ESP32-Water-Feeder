@@ -1,0 +1,12 @@
+# Water feeder OTA layout for a 4 MB ESP32 module.
+#
+# nvs and phy_init keep the same offsets as the old single-app layout so the
+# first serial flash of this table does not move them. The partition table and
+# bootloader are unchanged.
+#
+# Name,      Type, SubType, Offset,   Size,     Flags
+nvs,         data, nvs,     0x9000,   0x6000,
+phy_init,    data, phy,     0xF000,   0x1000,
+otadata,     data, ota,     0x10000,  0x2000,
+ota_0,       app,  ota_0,   0x20000,  0x1F0000,
+ota_1,       app,  ota_1,   0x210000, 0x1F0000,

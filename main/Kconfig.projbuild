@@ -81,4 +81,27 @@ menu "Water Feeder Configuration"
             Friendly name of the device shown in Home Assistant. Avoid double
             quotes in this value.
 
+    config WATER_FEEDER_ENABLE_OTA
+        bool "Enable OTA firmware updates over HTTP(S)"
+        default y
+        depends on WATER_FEEDER_ENABLE_WIFI_MQTT
+        help
+            Adds a Home Assistant update entity, a manifest-URL text entity and
+            an OTA status sensor. The device downloads a new application image
+            from the URL in the manifest and reboots into it.
+
+            This requires the two-OTA partition table (partitions.csv) and a
+            module with at least 4 MB of flash. The first firmware with this
+            partition table must be written over USB.
+
+    config WATER_FEEDER_OTA_CHECK_INTERVAL_HOURS
+        int "Check the OTA manifest every N hours"
+        default 6
+        range 1 168
+        depends on WATER_FEEDER_ENABLE_OTA
+        help
+            How often the device fetches the manifest URL in the background.
+            A check also runs after every MQTT connection and whenever the
+            "Check for update" button is pressed.
+
 endmenu

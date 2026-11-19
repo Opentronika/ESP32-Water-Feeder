@@ -16,6 +16,8 @@ The firmware:
   and device restart.
 - Publishes availability with an MQTT Last Will, so HA shows the device as
   offline when it disconnects.
+- Supports over-the-air (OTA) firmware updates from HTTP(S), with a native
+  Home Assistant **Update** entity and automatic update checks.
 
 ---
 
@@ -51,7 +53,8 @@ Commands do not interrupt a fill in progress; they are handled right after it.
 
 ### Parts
 
-- ESP32 development board
+- ESP32 development board with **at least 4 MB of flash** (needed for the two
+  OTA application slots)
 - 5 V relay module with optocoupler (or a relay board with a transistor input)
 - 12 V / 5 V water pump and a suitable power supply
 - Float switch (vertical or horizontal, normally open, closes when the tank is full)
@@ -168,6 +171,8 @@ Go to **Water Feeder Configuration**:
 | MQTT base topic | `water_feeder` | Prefix for all topics. **Use a unique value per feeder.** |
 | Home Assistant discovery prefix | `homeassistant` | Must match the discovery prefix in HA. |
 | Device name in Home Assistant | `Water Feeder` | Friendly name shown in HA. |
+| Enable OTA firmware updates | on | Adds the HA update entity and OTA commands. Requires 4 MB flash. |
+| Check the OTA manifest every N hours | 6 | Background update check interval (1–168 hours). |
 
 Notes:
 
@@ -190,8 +195,37 @@ idf.py -p /dev/ttyUSB0 flash monitor
 Replace `/dev/ttyUSB0` with your port (`/dev/ttyACM0`, `COM3`, …). Exit the
 monitor with `Ctrl+]`.
 
+The project uses `partitions.csv` (two OTA slots) and a 4 MB flash size. The
+**first** OTA-capable firmware must be written over USB. After that, updates
+can be installed over the network. If your board only has 2 MB of flash, the
+partition table will not fit — use a 4 MB module or reduce the application
+size first.
+
+`sdkconfig` is gitignored and is not overwritten by `sdkconfig.defaults`. If
+you already had an `sdkconfig` from a pre-OTA build, either delete it and let
+the project regenerate it, or run `idf.py menuconfig` and set
+**Partition Table → Custom partition table CSV** to `partitions.csv`, plus
+**Serial flasher config → Flash size → 4 MB**. The build log should say
+`App version: 1.1.0` (or your `PROJECT_VER`) and show a partition table with
+`ota_0`, `ota_1`, and `otadata`.
+
+Check the flash size if you are unsure:
+
+```bash
+esptool -p /dev/ttyUSB0 flash_id
+```
+
 On first boot the device fills the tank immediately if the float is low, then
 starts its periodic checks.
+
+Firmware versioning is one line in `CMakeLists.txt`:
+
+```cmake
+set(PROJECT_VER "1.1.0")
+```
+
+Bump it for every release. The value is compiled into the image and shown to
+Home Assistant as the installed version.
 
 ---
 
@@ -236,6 +270,10 @@ mosquitto_sub -h 192.168.1.10 -u your_user -P your_password \
 | `button.water_feeder_refresh_state` | button | Read the float and publish the state **without** filling |
 | `button.water_feeder_reset_statistics` | button | Reset the persisted counters |
 | `button.water_feeder_restart` | button | Reboot the ESP32 |
+| `update.water_feeder_firmware` | update | Installed/latest firmware version and **Install** action |
+| `text.water_feeder_ota_manifest_url` | text | URL of the JSON update manifest |
+| `button.water_feeder_ota_check` | button | Fetch the manifest now |
+| `sensor.water_feeder_ota_status` | sensor | `idle`, `checking`, `update_available`, `downloading`, `failed`, … |
 
 The entity IDs are based on the default base topic `water_feeder`. If you change
 the base topic, the IDs change accordingly (for example,
@@ -261,6 +299,12 @@ All topics are derived from the configured base topic. The default is
 | `water_feeder/cmd/refresh` | HA → ESP32 | no | any payload |
 | `water_feeder/cmd/reset` | HA → ESP32 | no | any payload |
 | `water_feeder/cmd/restart` | HA → ESP32 | no | any payload |
+| `water_feeder/cmd/ota_manifest` | HA → ESP32 | no | manifest URL, or empty to clear |
+| `water_feeder/cmd/ota_check` | HA → ESP32 | no | any payload; fetch the manifest now |
+| `water_feeder/cmd/ota` | HA → ESP32 | no | `install` (use manifest URL) or a direct image URL |
+| `water_feeder/ota/state` | ESP32 → HA | yes | Update entity JSON (installed/latest/progress) |
+| `water_feeder/ota/status` | ESP32 → HA | yes | Human-readable OTA status |
+| `water_feeder/ota/manifest_url` | ESP32 → HA | yes | Current manifest URL |
 
 State payload example:
 
@@ -295,6 +339,16 @@ mosquitto_pub -h $BROKER -u $USER -P $PASS -t water_feeder/cmd/reset -m ''
 
 # Reboot the device
 mosquitto_pub -h $BROKER -u $USER -P $PASS -t water_feeder/cmd/restart -m ''
+
+# OTA: set the manifest URL, check it, then install
+mosquitto_pub -h $BROKER -u $USER -P $PASS \
+  -t water_feeder/cmd/ota_manifest -m 'http://192.168.1.50:8000/manifest.json'
+mosquitto_pub -h $BROKER -u $USER -P $PASS -t water_feeder/cmd/ota_check -m ''
+mosquitto_pub -h $BROKER -u $USER -P $PASS -t water_feeder/cmd/ota -m 'install'
+
+# OTA: or install directly from an image URL
+mosquitto_pub -h $BROKER -u $USER -P $PASS \
+  -t water_feeder/cmd/ota -m 'https://example.com/water_feeder.bin'
 ```
 
 Watch the state live:
@@ -306,7 +360,205 @@ mosquitto_sub -h 192.168.1.10 -u your_user -P your_password \
 
 ---
 
-## 7. Example dashboard card
+## 7. Firmware updates (OTA)
+
+The firmware uses two application slots (`ota_0` and `ota_1`) and the ESP-IDF
+OTA bootloader. A new image is written to the passive slot, validated, and only
+then selected for the next boot. If the download is interrupted, the running
+firmware is untouched.
+
+Home Assistant gets a native **Update** entity that shows the installed and
+latest versions, a **Check for update** button, a **Firmware manifest URL**
+text entity, and an **OTA status** diagnostic sensor.
+
+### How it works
+
+1. The device fetches a small JSON manifest over HTTP(S).
+2. The manifest names the new version and the firmware image URL.
+3. HA shows an update when `version` differs from the running version.
+4. Pressing **Install** streams the image into the passive OTA slot.
+5. The device validates the image, reboots, and reconnects with the new
+   version. **The first OTA-capable firmware still has to be flashed over USB.**
+
+Manifest format (`ota/manifest.example.json`):
+
+```json
+{
+  "version": "1.1.0",
+  "url": "https://example.com/water_feeder/water_feeder-1.1.0.bin",
+  "release_url": "https://example.com/water_feeder/releases/1.1.0",
+  "release_summary": "OTA support, HA update entity, and bug fixes"
+}
+```
+
+| Key | Required | Meaning |
+| --- | -------- | ------- |
+| `version` | yes | Version string shown in HA. Must differ from the running version to show an update. |
+| `url` | yes | Absolute `http://` or `https://` URL of the `.bin` file. |
+| `release_url` | no | Link to release notes shown by the HA update entity. |
+| `release_summary` | no | Short changelog (keep it under 255 characters). |
+
+### Quick local test (recommended first)
+
+**Step 1 — flash the OTA-capable base firmware over USB.**
+
+```bash
+# PROJECT_VER is 1.1.0 in CMakeLists.txt
+idf.py build
+idf.py -p /dev/ttyUSB0 flash monitor
+```
+
+Wait until MQTT connects and HA creates the new entities.
+
+**Step 2 — build a new version without flashing it over USB.**
+
+Edit `CMakeLists.txt`:
+
+```cmake
+set(PROJECT_VER "1.2.0")
+```
+
+Then build:
+
+```bash
+idf.py build
+```
+
+**Step 3 — serve the image and manifest on your LAN.**
+
+From the project root:
+
+```bash
+python3 tools/serve_ota.py --version 1.2.0
+```
+
+The helper serves `build/water_feeder.bin`, generates `manifest.json`, and
+prints URLs similar to:
+
+```
+Image URL: http://192.168.1.50:8000/water_feeder.bin
+Manifest : http://192.168.1.50:8000/manifest.json
+```
+
+Use the **Manifest** URL. The PC running the helper must stay awake, and the
+ESP32 must be able to reach it on port 8000. Allow the port through the PC
+firewall if needed.
+
+**Step 4 — install from Home Assistant.**
+
+1. Open **Settings → Devices & services → Entities**.
+2. Find `text.water_feeder_ota_manifest_url` and enter the manifest URL.
+3. `sensor.water_feeder_ota_status` changes to
+   `update_available: 1.2.0` after the automatic check.
+4. Open `update.water_feeder_firmware`; it shows version `1.2.0` available.
+5. Press **Install**.
+6. Watch the status change through `checking` → `downloading` → `success_rebooting`.
+7. After the reboot the same entity shows `1.2.0` installed and “Up to date”.
+
+You can also press `button.water_feeder_ota_check` to re-fetch the manifest
+manually.
+
+**Or use MQTT directly:**
+
+```bash
+mosquitto_pub -h 192.168.1.10 -u USER -P PASS \
+  -t water_feeder/cmd/ota_manifest -m 'http://192.168.1.50:8000/manifest.json'
+mosquitto_pub -h 192.168.1.10 -u USER -P PASS \
+  -t water_feeder/cmd/ota_check -m ''
+mosquitto_pub -h 192.168.1.10 -u USER -P PASS \
+  -t water_feeder/cmd/ota -m 'install'
+```
+
+Watch progress:
+
+```bash
+mosquitto_sub -h 192.168.1.10 -u USER -P PASS -t 'water_feeder/ota/#' -v
+```
+
+You can skip the manifest and install a URL directly:
+
+```bash
+mosquitto_pub -h 192.168.1.10 -u USER -P PASS \
+  -t water_feeder/cmd/ota -m 'http://192.168.1.50:8000/water_feeder.bin'
+```
+
+### Host the files on Home Assistant
+
+Home Assistant can serve the firmware itself from its `config/www` folder:
+
+1. Create `config/www/ota/` on the HA host (File editor, Samba, or SSH).
+2. Copy `build/water_feeder.bin` there.
+3. Create `config/www/ota/manifest.json` pointing at HA's IP address:
+
+```json
+{
+  "version": "1.1.0",
+  "url": "http://192.168.1.10:8123/local/ota/water_feeder.bin",
+  "release_summary": "OTA test from Home Assistant"
+}
+```
+
+4. Set `text.water_feeder_ota_manifest_url` to
+   `http://192.168.1.10:8123/local/ota/manifest.json`.
+
+Use the HA **IP address**, not `homeassistant.local`: the ESP32 does not use
+mDNS for this. Files under `/local/` are served without authentication. If your
+HA uses HTTPS with a self-signed certificate, the ESP32 will reject it; use the
+plain HTTP port for local tests, or add your CA to the firmware.
+
+### Host the files on a public HTTPS server
+
+For production, put the `.bin` on any HTTPS host with a certificate trusted by
+the ESP-IDF certificate bundle (for example Let's Encrypt). GitHub Releases is
+a convenient free option:
+
+1. Create a release, for example `v1.1.0`, and upload
+   `build/water_feeder.bin` as a release asset.
+2. Host `manifest.json` in the repository (raw GitHub URL), GitHub Pages, or a
+   gist.
+3. Use the release asset URL in the manifest:
+
+```json
+{
+  "version": "1.1.0",
+  "url": "https://github.com/YOUR_USER/water_feeder/releases/download/v1.1.0/water_feeder.bin",
+  "release_url": "https://github.com/YOUR_USER/water_feeder/releases/tag/v1.1.0",
+  "release_summary": "OTA support"
+}
+```
+
+HTTPS redirects (including GitHub asset redirects) are followed, and the
+built-in certificate bundle verifies the server.
+
+> 🔐 **Security:** plain `http://` OTA is enabled in `sdkconfig.defaults` only
+> to make local testing easy. Anyone who can spoof the download could replace
+> the firmware. Use HTTPS for anything outside a trusted LAN. The manifest is
+> not cryptographically signed, so protect it with HTTPS too. For stronger
+> guarantees enable Secure Boot and signed app images.
+
+### OTA status values
+
+| Status | Meaning |
+| ------ | ------- |
+| `idle` | No update operation is running. |
+| `checking` | Fetching the manifest. |
+| `update_available: X` | Manifest offers version `X`. |
+| `up_to_date` | Manifest version equals the running version. |
+| `queued` | Install request received. |
+| `downloading` | Streaming the image to the passive OTA slot. |
+| `success_rebooting` | Image validated; rebooting into it. |
+| `failed: …` | Download/validation failed; the old firmware keeps running. |
+| `no_manifest_url` / `no_image_url` | Configure the manifest or pass a direct image URL. |
+
+The serial monitor also prints the image version and the download result. If
+the new image cannot start at all, the bootloader’s rollback support can return
+to the previous application; application-level crash loops after `app_main`
+are not automatically rolled back in the default configuration, so test new
+firmware before releasing it.
+
+---
+
+## 8. Example dashboard card
 
 Add a card to a Lovelace dashboard (**Edit dashboard → Add card → Manual**):
 
@@ -325,6 +577,10 @@ entities:
   - entity: button.water_feeder_manual_fill
   - entity: button.water_feeder_refresh_state
   - entity: button.water_feeder_reset_statistics
+  - entity: update.water_feeder_firmware
+  - entity: text.water_feeder_ota_manifest_url
+  - entity: button.water_feeder_ota_check
+  - entity: sensor.water_feeder_ota_status
 ```
 
 Add a history graph for the fill count and total fill time to see usage over
@@ -332,7 +588,7 @@ time. Both are `total_increasing`, so HA long-term statistics work directly.
 
 ---
 
-## 8. Behaviour details
+## 9. Behaviour details
 
 - **Automatic fill:** at every wakeup, if the float is low, the pump starts.
   The pump stops as soon as the float reports full, or after
@@ -357,10 +613,14 @@ time. Both are `total_increasing`, so HA long-term statistics work directly.
 - **Connectivity:** the device stays connected to Wi-Fi and MQTT between
   checks. It does not deep-sleep, which keeps buttons and commands responsive
   and lets HA show live availability.
+- **OTA checks:** after every MQTT connection and every `OTA check interval`,
+  the device fetches the manifest if a URL is configured. The manifest URL is
+  stored in NVS. Downloads run in a separate task; fills are skipped while an
+  OTA update is in progress, and an OTA is refused while a fill is running.
 
 ---
 
-## 9. Troubleshooting
+## 10. Troubleshooting
 
 ### No device or entities in Home Assistant
 
@@ -395,6 +655,87 @@ time. Both are `total_increasing`, so HA long-term statistics work directly.
 - Verify the port: `1883` for plain MQTT, `8883` for MQTT over TLS.
 - Recheck the username and password in menuconfig (they are stored in
   `sdkconfig`, which is gitignored).
+
+### OTA update never appears
+
+- Set `text.water_feeder_ota_manifest_url` (or publish
+  `water_feeder/cmd/ota_manifest`) first.
+- Check `sensor.water_feeder_ota_status`; `no_manifest_url`,
+  `manifest_failed: connect`, or `manifest_failed: HTTP 404` explains most
+  cases.
+- The manifest `version` must be different from the running version.
+- Confirm the ESP32 can reach the host. Use an IP address, not a `.local` name.
+- Allow the server port through the PC firewall.
+- For HTTPS, the certificate must be trusted by the ESP-IDF bundle. A
+  self-signed HA certificate will fail; use plain HTTP locally or add your CA.
+
+### OTA download fails
+
+- Check the serial monitor for `OTA begin failed`, HTTP status, or TLS errors.
+- Use `water_feeder/ota/status` and `water_feeder/ota/state` to see progress.
+- Make sure the URL points at the **application** `.bin`
+  (`build/water_feeder.bin`), not the bootloader or a merged factory image.
+- Verify that the board has 4 MB flash and that the partition table contains
+  `ota_0`, `ota_1`, and `otadata`:
+  ```bash
+  esptool -p /dev/ttyUSB0 flash_id
+  ```
+- If the image is larger than 1984 KB, reduce the application size or use a
+  larger flash/partition layout.
+- `ESP_ERR_OTA_ROLLBACK_INVALID_STATE` means the running image was still
+  pending verification; the firmware confirms it on startup, so reboot once
+  and retry.
+
+### Device no longer boots after an OTA
+
+- Reconnect USB and flash the known-good image:
+  ```bash
+  idf.py -p /dev/ttyUSB0 flash monitor
+  ```
+- If the partition table or OTA data is inconsistent, erase and reflash:
+  ```bash
+  idf.py -p /dev/ttyUSB0 erase-flash
+  idf.py -p /dev/ttyUSB0 flash monitor
+  ```
+  This also clears the persisted fill statistics.
+
+### Brownout detector was triggered (boot loop)
+
+The serial log ends shortly after `phy_init: phy_version ...` or
+`esp_wifi_start()` with:
+
+```
+E BOD: Brownout detector was triggered
+rst:0x3 (SW_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)
+```
+
+First check the log for a firmware panic above the reset, such as
+`***ERROR*** A stack overflow in task ...`, `Guru Meditation`, or an assert.
+A panic puts the board into a fast reboot loop, and the repeated radio startup
+can brown out an otherwise adequate supply. Fix the panic first; the device
+should then boot normally.
+
+If you see **only** the BOD lines with no panic, the 3.3 V rail is collapsing
+when the Wi-Fi radio/PHY powers up. The detector is already at its lowest
+level (`CONFIG_ESP_BROWNOUT_DET_LVL_SEL_0`, about 2.43 V), so the supply is
+dropping very far. Fix the power path, in this order:
+
+- Power the board from a **5 V / 2 A** supply through a short, thick USB cable.
+  Avoid unpowered hubs, very long cables, and weak USB ports.
+- Power the relay module and pump from their **own** supply (common ground
+  only). Never power the relay coil or pump from the ESP32's 3.3 V rail.
+- Add bulk capacitance near the ESP32: a **470–1000 µF** electrolytic plus a
+  **100 nF** ceramic across 3.3 V and GND. Check the 3.3 V regulator and its
+  input capacitor; a tired regulator or missing input cap causes exactly this.
+- Measure 3.3 V while the board boots. If it dips below ~3.0 V, the supply
+  needs fixing.
+- If the supply is only marginal, you can lower the radio current with
+  `CONFIG_ESP_PHY_MAX_WIFI_TX_POWER` (for example `13` dBm) in `menuconfig`.
+  This reduces range and may not be enough on a poor supply.
+
+As a **diagnostic only**, `CONFIG_ESP_BROWNOUT_DET=n` will confirm whether the
+reset comes from the supply. Do not ship that setting: running below the
+specified voltage can corrupt flash/NVS and behave unpredictably.
 
 ### Water state is inverted
 
@@ -433,23 +774,29 @@ Keeping one base topic per device avoids this.
 
 ---
 
-## 10. Project layout
+## 11. Project layout
 
 ```
 .
-├── CMakeLists.txt
+├── CMakeLists.txt            # PROJECT_VER (firmware version) and Wi-Fi header generation
+├── partitions.csv            # 4 MB layout: nvs, phy_init, otadata, ota_0, ota_1
 ├── .env.example              # Wi-Fi credential template (copy to .env)
 ├── .env                      # your Wi-Fi credentials (gitignored)
-├── sdkconfig.defaults        # non-secret defaults (TLS bundle, HA integration on)
+├── sdkconfig.defaults        # non-secret defaults (TLS bundle, 4 MB flash, OTA on)
+├── ota/
+│   └── manifest.example.json # example OTA manifest for a public host
 ├── tools/
-│   └── generate_wifi_config.py  # builds main/wifi_config.h from .env
+│   ├── generate_wifi_config.py  # builds main/wifi_config.h from .env
+│   └── serve_ota.py             # local HTTP OTA server + generated manifest
 ├── main/
 │   ├── CMakeLists.txt
 │   ├── Kconfig.projbuild     # all Water Feeder Configuration options
 │   ├── idf_component.yml     # MQTT component + optional Wi-Fi remote support
 │   ├── wifi_config.h.in      # template for the generated Wi-Fi header
 │   ├── wifi_config.h         # generated from .env at build time (gitignored)
-│   └── app_main.c            # feeder logic, MQTT, HA discovery
+│   ├── firmware_version.h.in # template for the generated version header
+│   ├── firmware_version.h    # generated from PROJECT_VER (gitignored)
+│   └── app_main.c            # feeder logic, MQTT, HA discovery, OTA engine
 └── README.md
 ```
 
@@ -459,8 +806,13 @@ also gitignored.
 
 ---
 
-## 11. Multiple feeders
+## 12. Multiple feeders
 
 Give each device a unique `WATER_FEEDER_MQTT_BASE_TOPIC` (for example
 `water_feeder_balcony` and `water_feeder_garden`) and a unique device name.
 Each base topic creates its own Home Assistant device and entity IDs.
+
+OTA works per device. All feeders can use the same manifest URL if they run the
+same firmware; each device stores its own manifest URL and checks/installs on
+its own schedule. To roll out different versions, give each device a different
+manifest URL.

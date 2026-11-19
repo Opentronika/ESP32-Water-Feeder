@@ -4,3 +4,13 @@ CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y
 
 # Home Assistant integration is enabled by default
 CONFIG_WATER_FEEDER_ENABLE_WIFI_MQTT=y
+
+# OTA needs a 4 MB module and the two-application layout in partitions.csv.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# Allow plain http:// firmware URLs for local/LAN testing. Firmware is still
+# authenticated by the app image format, but use HTTPS (the default) in
+# production so the download cannot be replaced in transit.
+CONFIG_ESP_HTTPS_OTA_ALLOW_HTTP=y

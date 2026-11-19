@@ -10,9 +10,10 @@ build_*/
 sdkconfig
 sdkconfig.old
 
-# Local secrets and generated Wi-Fi configuration
+# Local secrets and generated configuration
 .env
 main/wifi_config.h
+main/firmware_version.h
 
 # Python cache from tools/
 __pycache__/
