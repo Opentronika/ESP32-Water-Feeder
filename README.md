@@ -13,7 +13,9 @@ The firmware:
 - Reports every fill: start, progress per second, result, duration, and totals.
 - Keeps the fill counter and total pump time in NVS, so they survive reboots.
 - Provides Home Assistant buttons for manual fill, refresh, statistics reset,
-  and device restart.
+  device restart, and an **emergency pump stop** for a pump that is stuck on.
+- Provides an **Automation** switch that stops sensor checks and fills (and
+  keeps them stopped across reboots) so components can be disconnected safely.
 - Publishes availability with an MQTT Last Will, so HA shows the device as
   offline when it disconnects.
 - Supports over-the-air (OTA) firmware updates from HTTP(S), with a native
@@ -46,6 +48,8 @@ Every **wakeup** (every `CHECK_INTERVAL_MIN` minutes) the device:
    arrives.
 
 Commands do not interrupt a fill in progress; they are handled right after it.
+The two exceptions are the emergency pump stop and disabling automation, which
+abort a running fill within one second.
 
 ---
 
@@ -163,6 +167,7 @@ Go to **Water Feeder Configuration**:
 | Enable Wi-Fi and MQTT | on | Turn off for bench tests without a network. |
 | Float sensor GPIO | 12 | GPIO of the float switch. |
 | Relay GPIO | 23 | GPIO that drives the relay input. |
+| Relay pulse width (ms) | 80 | Pulse length for a latching/impulse relay. Increase it if the relay misses pulses. |
 | Automatic check interval (minutes) | 30 | How often the tank is checked and reported. |
 | Maximum pump run time per fill (seconds) | 10 | Safety stop for the pump. |
 | MQTT broker URI | `mqtt://192.168.1.10:1883` | **Change to your broker IP.** Use `mqtt://IP:1883` for a plain local broker or `mqtts://IP:8883` for TLS. |
@@ -206,7 +211,7 @@ you already had an `sdkconfig` from a pre-OTA build, either delete it and let
 the project regenerate it, or run `idf.py menuconfig` and set
 **Partition Table → Custom partition table CSV** to `partitions.csv`, plus
 **Serial flasher config → Flash size → 4 MB**. The build log should say
-`App version: 1.1.0` (or your `PROJECT_VER`) and show a partition table with
+`App version: 1.2.0` (or your `PROJECT_VER`) and show a partition table with
 `ota_0`, `ota_1`, and `otadata`.
 
 Check the flash size if you are unsure:
@@ -221,7 +226,7 @@ starts its periodic checks.
 Firmware versioning is one line in `CMakeLists.txt`:
 
 ```cmake
-set(PROJECT_VER "1.1.0")
+set(PROJECT_VER "1.2.0")
 ```
 
 Bump it for every release. The value is compiled into the image and shown to
@@ -258,18 +263,20 @@ mosquitto_sub -h 192.168.1.10 -u your_user -P your_password \
 
 | Entity | Type | Meaning |
 | ------ | ---- | ------- |
-| `sensor.water_feeder_water_level` | sensor | `full` or `low` |
-| `binary_sensor.water_feeder_tank_full` | binary sensor | `ON` when the float reports full |
-| `binary_sensor.water_feeder_pump_running` | binary sensor | `ON` while the pump is energized |
-| `sensor.water_feeder_status` | sensor | `full`, `low`, or `filling` |
+| `sensor.water_feeder_water_level` | sensor | `full`, `low`, or `unknown` (while automation is disabled) |
+| `binary_sensor.water_feeder_tank_full` | binary sensor | `ON` when the float reports full, `unknown` while disabled |
+| `binary_sensor.water_feeder_pump_running` | binary sensor | `ON` while the pump is commanded on (not measured) |
+| `sensor.water_feeder_status` | sensor | `full`, `low`, `filling`, or `disabled` |
 | `sensor.water_feeder_last_fill_duration` | sensor | Duration of the last fill in seconds |
-| `sensor.water_feeder_last_fill_result` | sensor | `filled`, `max_time`, `already_full`, or `none` |
+| `sensor.water_feeder_last_fill_result` | sensor | `filled`, `max_time`, `already_full`, `aborted`, or `none` |
 | `sensor.water_feeder_fill_count` | sensor | Number of fills (persisted in NVS) |
 | `sensor.water_feeder_total_fill_time` | sensor | Total pump seconds (persisted in NVS) |
 | `button.water_feeder_manual_fill` | button | Run one fill cycle now |
 | `button.water_feeder_refresh_state` | button | Read the float and publish the state **without** filling |
 | `button.water_feeder_reset_statistics` | button | Reset the persisted counters |
 | `button.water_feeder_restart` | button | Reboot the ESP32 |
+| `button.water_feeder_emergency_pump_stop` | button | Send one relay pulse to stop a pump that is stuck on |
+| `switch.water_feeder_automation` | switch | Enable/disable sensor checks and fills (persisted across reboots) |
 | `update.water_feeder_firmware` | update | Installed/latest firmware version and **Install** action |
 | `text.water_feeder_ota_manifest_url` | text | URL of the JSON update manifest |
 | `button.water_feeder_ota_check` | button | Fetch the manifest now |
@@ -299,6 +306,8 @@ All topics are derived from the configured base topic. The default is
 | `water_feeder/cmd/refresh` | HA → ESP32 | no | any payload |
 | `water_feeder/cmd/reset` | HA → ESP32 | no | any payload |
 | `water_feeder/cmd/restart` | HA → ESP32 | no | any payload |
+| `water_feeder/cmd/enabled` | HA → ESP32 | no | `ON` or `OFF` (`1`/`0`, `true`/`false` also accepted) |
+| `water_feeder/cmd/pump_toggle` | HA → ESP32 | no | any payload; sends one emergency relay pulse |
 | `water_feeder/cmd/ota_manifest` | HA → ESP32 | no | manifest URL, or empty to clear |
 | `water_feeder/cmd/ota_check` | HA → ESP32 | no | any payload; fetch the manifest now |
 | `water_feeder/cmd/ota` | HA → ESP32 | no | `install` (use manifest URL) or a direct image URL |
@@ -314,6 +323,7 @@ State payload example:
   "full": false,
   "pump": true,
   "status": "filling",
+  "enabled": true,
   "last_fill_seconds": 7,
   "last_fill_result": "filled",
   "fill_count": 42,
@@ -340,9 +350,18 @@ mosquitto_pub -h $BROKER -u $USER -P $PASS -t water_feeder/cmd/reset -m ''
 # Reboot the device
 mosquitto_pub -h $BROKER -u $USER -P $PASS -t water_feeder/cmd/restart -m ''
 
+# Stop a pump that is stuck on (one relay pulse)
+mosquitto_pub -h $BROKER -u $USER -P $PASS -t water_feeder/cmd/pump_toggle -m ''
+
+# Disable automation for maintenance (persisted across reboots)
+mosquitto_pub -h $BROKER -u $USER -P $PASS -t water_feeder/cmd/enabled -m 'OFF'
+
+# Re-enable automation (runs an immediate sensor check and fill if low)
+mosquitto_pub -h $BROKER -u $USER -P $PASS -t water_feeder/cmd/enabled -m 'ON'
+
 # OTA: set the manifest URL, check it, then install
 mosquitto_pub -h $BROKER -u $USER -P $PASS \
-  -t water_feeder/cmd/ota_manifest -m 'http://192.168.1.50:8000/manifest.json'
+  -t water_feeder/cmd/ota_manifest -m 'http://192.168.1.50:8080/manifest.json'
 mosquitto_pub -h $BROKER -u $USER -P $PASS -t water_feeder/cmd/ota_check -m ''
 mosquitto_pub -h $BROKER -u $USER -P $PASS -t water_feeder/cmd/ota -m 'install'
 
@@ -384,10 +403,10 @@ Manifest format (`ota/manifest.example.json`):
 
 ```json
 {
-  "version": "1.1.0",
-  "url": "https://example.com/water_feeder/water_feeder-1.1.0.bin",
-  "release_url": "https://example.com/water_feeder/releases/1.1.0",
-  "release_summary": "OTA support, HA update entity, and bug fixes"
+  "version": "1.2.0",
+  "url": "https://example.com/water_feeder/water_feeder-1.2.0.bin",
+  "release_url": "https://example.com/water_feeder/releases/1.2.0",
+  "release_summary": "Emergency pump stop button and persistent maintenance switch"
 }
 ```
 
@@ -400,22 +419,23 @@ Manifest format (`ota/manifest.example.json`):
 
 ### Quick local test (recommended first)
 
-**Step 1 — flash the OTA-capable base firmware over USB.**
+**Step 1 — flash the OTA-capable base firmware over USB (once).**
 
 ```bash
-# PROJECT_VER is 1.1.0 in CMakeLists.txt
+# PROJECT_VER is 1.2.0 in CMakeLists.txt
 idf.py build
 idf.py -p /dev/ttyUSB0 flash monitor
 ```
 
-Wait until MQTT connects and HA creates the new entities.
+Wait until MQTT connects and HA creates the new entities. After this, every
+later release goes over the air — no USB needed.
 
-**Step 2 — build a new version without flashing it over USB.**
+**Step 2 — bump the version and build the next release.**
 
 Edit `CMakeLists.txt`:
 
 ```cmake
-set(PROJECT_VER "1.2.0")
+set(PROJECT_VER "1.3.0")
 ```
 
 Then build:
@@ -424,63 +444,82 @@ Then build:
 idf.py build
 ```
 
-**Step 3 — serve the image and manifest on your LAN.**
+The version must differ from the installed one (`1.2.0` here), otherwise the
+device reports `up_to_date`.
 
-From the project root:
+**Step 3 — one command serves, publishes and (optionally) installs.**
+
+From the project root, while the device is running and connected to MQTT:
 
 ```bash
-python3 tools/serve_ota.py --version 1.2.0
+python3 tools/serve_ota.py --version 1.3.0 --install
 ```
 
-The helper serves `build/water_feeder.bin`, generates `manifest.json`, and
-prints URLs similar to:
+That single command:
 
+1. serves `build/water_feeder.bin` and a generated `manifest.json` over HTTP,
+2. publishes the manifest URL to `water_feeder/cmd/ota_manifest`,
+3. publishes `water_feeder/cmd/ota_check`,
+4. and, with `--install`, publishes `water_feeder/cmd/ota` = `install` a few
+   seconds later so the device downloads and reboots on its own.
+
+It needs no extra Python packages (`paho-mqtt` is not required). The PC must
+stay awake until the download finishes.
+
+**Configure the addresses.** The editable defaults are at the top of
+`tools/serve_ota.py`:
+
+```python
+OTA_HOST = ""              # empty = auto-detect this PC's LAN IP
+OTA_PORT = 8080            # HTTP port for image + manifest
+MQTT_HOST = "192.168.1.8"  # your Mosquitto broker
+MQTT_PORT = 1883
+MQTT_USERNAME = ""
+MQTT_PASSWORD = ""
+MQTT_BASE_TOPIC = "water_feeder"
+AUTO_INSTALL = False       # True = always act like --install
 ```
-Image URL: http://192.168.1.50:8000/water_feeder.bin
-Manifest : http://192.168.1.50:8000/manifest.json
+
+Every value has a matching flag (`--host`, `--port`, `--mqtt-host`,
+`--mqtt-port`, `--mqtt-username`, `--mqtt-password`, `--base-topic`) if you
+prefer not to edit the file.
+
+Port **8080** is the default because some PC firewalls block inbound 8000.
+If the device cannot reach the PC, allow the chosen port through the firewall
+and confirm both machines are on the same subnet. Use `--no-mqtt` to only
+serve the files and set the URL in HA by hand.
+
+**Step 4 — watch it (or use Home Assistant).**
+
+```bash
+mosquitto_sub -h 192.168.1.8 -t 'water_feeder/ota/#' -v
 ```
 
-Use the **Manifest** URL. The PC running the helper must stay awake, and the
-ESP32 must be able to reach it on port 8000. Allow the port through the PC
-firewall if needed.
+With `--install` you will see `checking` → `update_available: 1.3.0` →
+`downloading` (0–100 %) → `success_rebooting`, then after the reboot
+`installed_version: 1.3.0` and `up_to_date`.
 
-**Step 4 — install from Home Assistant.**
+To drive it from HA instead, omit `--install` and use:
 
 1. Open **Settings → Devices & services → Entities**.
-2. Find `text.water_feeder_ota_manifest_url` and enter the manifest URL.
-3. `sensor.water_feeder_ota_status` changes to
-   `update_available: 1.2.0` after the automatic check.
-4. Open `update.water_feeder_firmware`; it shows version `1.2.0` available.
-5. Press **Install**.
-6. Watch the status change through `checking` → `downloading` → `success_rebooting`.
-7. After the reboot the same entity shows `1.2.0` installed and “Up to date”.
+2. `sensor.water_feeder_ota_status` shows `update_available: 1.3.0` after the
+   automatic check (`button.water_feeder_ota_check` re-fetches the manifest).
+3. Open `update.water_feeder_firmware`; it shows version `1.3.0` available.
+4. Press **Install** and watch the status as above.
+5. After the reboot the same entity shows `1.3.0` installed and “Up to date”.
 
-You can also press `button.water_feeder_ota_check` to re-fetch the manifest
-manually.
-
-**Or use MQTT directly:**
-
-```bash
-mosquitto_pub -h 192.168.1.10 -u USER -P PASS \
-  -t water_feeder/cmd/ota_manifest -m 'http://192.168.1.50:8000/manifest.json'
-mosquitto_pub -h 192.168.1.10 -u USER -P PASS \
-  -t water_feeder/cmd/ota_check -m ''
-mosquitto_pub -h 192.168.1.10 -u USER -P PASS \
-  -t water_feeder/cmd/ota -m 'install'
-```
-
-Watch progress:
-
-```bash
-mosquitto_sub -h 192.168.1.10 -u USER -P PASS -t 'water_feeder/ota/#' -v
-```
+The manifest URL is stored in NVS, so the next release reuses it — just bump
+`PROJECT_VER`, rebuild, and re-run `serve_ota.py` with the new `--version`.
 
 You can skip the manifest and install a URL directly:
 
 ```bash
-mosquitto_pub -h 192.168.1.10 -u USER -P PASS \
-  -t water_feeder/cmd/ota -m 'http://192.168.1.50:8000/water_feeder.bin'
+mosquitto_pub -h 192.168.1.8 \
+  -t water_feeder/cmd/ota -m 'http://192.168.1.50:8080/water_feeder.bin'
 ```
+
+Add `-u USER -P PASS` to any `mosquitto_pub`/`mosquitto_sub` call if your
+broker requires authentication.
 
 ### Host the files on Home Assistant
 
@@ -492,7 +531,7 @@ Home Assistant can serve the firmware itself from its `config/www` folder:
 
 ```json
 {
-  "version": "1.1.0",
+  "version": "1.2.0",
   "url": "http://192.168.1.10:8123/local/ota/water_feeder.bin",
   "release_summary": "OTA test from Home Assistant"
 }
@@ -512,7 +551,7 @@ For production, put the `.bin` on any HTTPS host with a certificate trusted by
 the ESP-IDF certificate bundle (for example Let's Encrypt). GitHub Releases is
 a convenient free option:
 
-1. Create a release, for example `v1.1.0`, and upload
+1. Create a release, for example `v1.2.0`, and upload
    `build/water_feeder.bin` as a release asset.
 2. Host `manifest.json` in the repository (raw GitHub URL), GitHub Pages, or a
    gist.
@@ -520,9 +559,9 @@ a convenient free option:
 
 ```json
 {
-  "version": "1.1.0",
-  "url": "https://github.com/YOUR_USER/water_feeder/releases/download/v1.1.0/water_feeder.bin",
-  "release_url": "https://github.com/YOUR_USER/water_feeder/releases/tag/v1.1.0",
+  "version": "1.2.0",
+  "url": "https://github.com/YOUR_USER/water_feeder/releases/download/v1.2.0/water_feeder.bin",
+  "release_url": "https://github.com/YOUR_USER/water_feeder/releases/tag/v1.2.0",
   "release_summary": "OTA support"
 }
 ```
@@ -577,6 +616,8 @@ entities:
   - entity: button.water_feeder_manual_fill
   - entity: button.water_feeder_refresh_state
   - entity: button.water_feeder_reset_statistics
+  - entity: button.water_feeder_emergency_pump_stop
+  - entity: switch.water_feeder_automation
   - entity: update.water_feeder_firmware
   - entity: text.water_feeder_ota_manifest_url
   - entity: button.water_feeder_ota_check
@@ -598,12 +639,30 @@ time. Both are `total_increasing`, so HA long-term statistics work directly.
 - **Manual fill:** the button uses exactly the same safety rules as an
   automatic fill. If the tank is already full, nothing runs and the result is
   `already_full`.
+- **Emergency pump stop:** the relay is an impulse/latching module, so the
+  firmware cannot set an absolute pump state without feedback. The button
+  sends **one relay pulse** and records the pump as OFF. Press it when the pump
+  is stuck on (for example after a missed OFF pulse); do not press it while the
+  pump is already off, because the same pulse will start it. If a fill is
+  running, the button aborts it within one second. The `Pump running` entity
+  shows the state the firmware last commanded, not a measured state.
+- **Automation switch:** turning `switch.water_feeder_automation` off stops the
+  automatic checks, refuses manual fills, aborts a fill in progress, and forces
+  the pump off if the firmware believes it is running. The float sensor is no
+  longer read, so the water level is reported as `unknown` while disabled.
+  The flag is stored in NVS: the device stays idle after a reboot or OTA until
+  the switch is turned back on. OTA updates, restart, statistics reset and the
+  emergency pump stop still work while disabled. Turning it on runs an
+  immediate check and fills the tank if it is low.
 - **Refresh state:** only reads the float and publishes the state. It never
-  turns the pump on.
+  turns the pump on. While automation is disabled, the sensor is not read and
+  only the disabled state is published.
 - **Reset statistics:** sets `fill_count` and `total_fill_seconds` to zero and
   clears the last-fill fields. It is stored in NVS.
-- **Restart:** publishes `offline`, reboots, and publishes `online` again after
-  reconnecting. The fill counters survive because they are stored in NVS.
+- **Restart:** turns the pump off first if the firmware believes it is running
+  (a latching relay keeps its state through a reboot), publishes `offline`,
+  reboots, and publishes `online` again after reconnecting. The fill counters
+  and the automation flag survive because they are stored in NVS.
 - **Availability:** the MQTT Last Will publishes retained `offline` if the
   device disconnects ungracefully. Home Assistant marks the entities
   unavailable until the device reconnects and publishes `online`.
@@ -751,6 +810,31 @@ The firmware assumes the float switch closes to GND when the tank is full
   `main/app_main.c` and rebuild.
 - Check the serial log for `Starting ... fill` and `Filling water ...`.
 - Power the pump from its own supply; do not draw pump current from the ESP32.
+
+### Pump stays on after a fill (stuck relay)
+
+The relay is toggled by a pulse, so a missed pulse leaves it out of sync with
+the firmware. Options:
+
+- Press `button.water_feeder_emergency_pump_stop` once to send another pulse
+  and record the pump as OFF.
+- Increase **Relay pulse width** in menuconfig (for example 100–150 ms) if this
+  happens regularly.
+- Check the relay module's input circuit and power supply. A weak supply or a
+  slow optocoupler can miss short pulses.
+- Note that the emergency button sends exactly one pulse. If the pump is
+  already off, that pulse turns it on; press it again to stop it.
+- Restarting the device does **not** reset a latching relay. If the pump is
+  stuck on, use the emergency button; a reboot alone will not stop it.
+
+### I need to disconnect the float sensor or relay
+
+Turn off `switch.water_feeder_automation` (or publish `OFF` to
+`water_feeder/cmd/enabled`) before touching the wiring. Automatic checks and
+fills stop immediately and the setting survives reboots and OTA updates.
+Turn it back on when the work is done; the device then checks the sensor and
+fills if necessary. Do not forget to re-enable it, or the tank will not be
+refilled automatically.
 
 ### Counters reset unexpectedly
 

@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.22)
 
 # Firmware version reported to Home Assistant and embedded in the app image.
 # Bump this for every OTA release (for example 1.1.0, 1.2.0, ...).
-set(PROJECT_VER "1.1.0")
+set(PROJECT_VER "1.2.0")
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 # "Trim" the build. Include the minimal set of components, main, and anything it depends on.

@@ -9,10 +9,12 @@
  *   CONFIG_WATER_FEEDER_MAX_FILL_SECONDS safety limit is reached.
  * - The fill action is reported while it happens and when it finishes.
  * - The following commands are accepted over MQTT:
- *      <base>/cmd/fill     run one fill cycle now
- *      <base>/cmd/refresh  read the float and publish the current state
- *      <base>/cmd/reset    reset the persisted fill statistics
- *      <base>/cmd/restart  reboot the ESP32
+ *      <base>/cmd/fill         run one fill cycle now
+ *      <base>/cmd/refresh      read the float and publish the current state
+ *      <base>/cmd/reset        reset the persisted fill statistics
+ *      <base>/cmd/restart      reboot the ESP32
+ *      <base>/cmd/enabled      ON/OFF: enable or disable automation (persisted)
+ *      <base>/cmd/pump_toggle  one emergency relay pulse (stop a stuck pump)
  *
  * Home Assistant entities are created automatically through MQTT discovery.
  */
@@ -76,6 +78,9 @@ static const char *TAG = "water_feeder";
 #define WF_AVAIL_TOPIC      WF_BASE_TOPIC "/availability"
 #define WF_CMD_PREFIX       WF_BASE_TOPIC "/cmd/"
 
+#define WF_CMD_ENABLED_TOPIC     WF_CMD_PREFIX "enabled"
+#define WF_CMD_PUMP_TOGGLE_TOPIC WF_CMD_PREFIX "pump_toggle"
+
 /* OTA topics. The update/status state is retained so Home Assistant can
  * restore it after a restart. */
 #define WF_OTA_STATE_TOPIC   WF_BASE_TOPIC "/ota/state"
@@ -118,9 +123,14 @@ static const TickType_t fill_time_tick = pdMS_TO_TICKS(1000); /* 1 second */
 #define WF_CMD_REFRESH_BIT (1U << 1)
 #define WF_CMD_RESET_BIT   (1U << 2)
 #define WF_CMD_RESTART_BIT (1U << 3)
+#define WF_CMD_ENABLE_BIT  (1U << 4)
+#define WF_CMD_DISABLE_BIT (1U << 5)
+#define WF_CMD_PUMP_TOGGLE_BIT (1U << 6)
 
 #define WF_CMD_ALL_BITS                                                       \
-    (WF_CMD_FILL_BIT | WF_CMD_REFRESH_BIT | WF_CMD_RESET_BIT | WF_CMD_RESTART_BIT)
+    (WF_CMD_FILL_BIT | WF_CMD_REFRESH_BIT | WF_CMD_RESET_BIT |                 \
+     WF_CMD_RESTART_BIT | WF_CMD_ENABLE_BIT | WF_CMD_DISABLE_BIT |             \
+     WF_CMD_PUMP_TOGGLE_BIT)
 
 static EventGroupHandle_t s_events;
 
@@ -138,9 +148,11 @@ typedef enum {
     FILL_RESULT_FILLED,
     FILL_RESULT_MAX_TIME,
     FILL_RESULT_ALREADY_FULL,
+    FILL_RESULT_ABORTED,
 } fill_result_t;
 
 typedef struct {
+    bool enabled;
     bool water_full;
     bool pump_on;
     bool filling;
@@ -152,6 +164,9 @@ typedef struct {
 
 static feeder_state_t s_state;
 static bool s_pump_on = false;
+/* Set from the MQTT task to interrupt a fill that is in progress. The fill
+ * loop checks it once per second and turns the pump off. */
+static volatile bool s_fill_abort = false;
 static esp_mqtt_client_handle_t s_mqtt_client = NULL;
 static volatile bool s_mqtt_connected = false;
 
@@ -186,6 +201,7 @@ static volatile int s_ota_progress_percent = -1;
 #define WF_NVS_NAMESPACE      "water_feeder"
 #define WF_NVS_KEY_FILL_COUNT "fill_count"
 #define WF_NVS_KEY_TOTAL_SECS "total_seconds"
+#define WF_NVS_KEY_ENABLED    "enabled"
 
 static void load_statistics(void)
 {
@@ -233,6 +249,49 @@ static void reset_statistics(void)
 }
 
 /* -------------------------------------------------------------------------
+ * NVS persistence for the automation enable flag
+ *
+ * The flag survives reboots and OTA updates. It defaults to enabled when it
+ * has never been written, so existing devices keep working after the update.
+ * ---------------------------------------------------------------------- */
+static void load_enabled(void)
+{
+    s_state.enabled = true;
+
+    nvs_handle_t handle;
+    if (nvs_open(WF_NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) {
+        return;
+    }
+
+    uint8_t value = 1;
+    if (nvs_get_u8(handle, WF_NVS_KEY_ENABLED, &value) == ESP_OK) {
+        s_state.enabled = (value != 0);
+    }
+    nvs_close(handle);
+}
+
+static void save_enabled(void)
+{
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(WF_NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Could not open NVS to save the enable flag (%s)",
+                 esp_err_to_name(err));
+        return;
+    }
+
+    err = nvs_set_u8(handle, WF_NVS_KEY_ENABLED, s_state.enabled ? 1 : 0);
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Could not save the enable flag to NVS (%s)",
+                 esp_err_to_name(err));
+    }
+    nvs_close(handle);
+}
+
+/* -------------------------------------------------------------------------
  * Relay and float sensor
  * ---------------------------------------------------------------------- */
 static void relay_enable(void)
@@ -257,7 +316,7 @@ static void relay_disable(void)
 static void pump_toggle(void)
 {
     relay_enable();
-    vTaskDelay(pdMS_TO_TICKS(50));
+    vTaskDelay(pdMS_TO_TICKS(CONFIG_WATER_FEEDER_RELAY_PULSE_MS));
     relay_disable();
 }
 
@@ -277,6 +336,22 @@ static void pump_off(void)
     }
     pump_toggle();
     s_pump_on = false;
+}
+
+/* Emergency stop for a pulse/latching relay.
+ *
+ * The relay module flips its state on every pulse, so the firmware cannot set
+ * an absolute state: it only knows the state it last commanded. This function
+ * sends exactly one pulse. It is meant for the case where the pump is stuck ON
+ * (for example after a missed OFF pulse) and records the pump as OFF, which is
+ * the safe assumption after an emergency stop. */
+static void pump_emergency_stop(void)
+{
+    pump_toggle();
+    s_pump_on = false;
+    s_state.pump_on = false;
+    ESP_LOGW(TAG,
+             "Emergency pump stop: relay pulsed once, pump assumed OFF");
 }
 
 /* The float switch closes to GND when the tank is full (internal pull-up). */
@@ -319,6 +394,8 @@ static const char *fill_result_str(fill_result_t result)
         return "max_time";
     case FILL_RESULT_ALREADY_FULL:
         return "already_full";
+    case FILL_RESULT_ABORTED:
+        return "aborted";
     case FILL_RESULT_NONE:
     default:
         return "none";
@@ -327,6 +404,9 @@ static const char *fill_result_str(fill_result_t result)
 
 static const char *status_str(void)
 {
+    if (!s_state.enabled) {
+        return "disabled";
+    }
     if (s_state.filling) {
         return "filling";
     }
@@ -351,15 +431,25 @@ static void publish_state(void)
         return;
     }
 
+    /* When automation is disabled the float sensor is not read (it may be
+     * disconnected for maintenance), so the level is reported as unknown
+     * instead of publishing a bogus reading. */
+    const char *level = s_state.enabled
+                            ? (s_state.water_full ? "full" : "low")
+                            : "unknown";
+    const char *full = s_state.enabled ? js_bool(s_state.water_full) : "null";
+
     char payload[512];
     snprintf(payload, sizeof(payload),
              "{\"level\":\"%s\",\"full\":%s,\"pump\":%s,\"status\":\"%s\","
+             "\"enabled\":%s,"
              "\"last_fill_seconds\":%d,\"last_fill_result\":\"%s\","
              "\"fill_count\":%" PRIu32 ",\"total_fill_seconds\":%" PRIu32 "}",
-             s_state.water_full ? "full" : "low",
-             js_bool(s_state.water_full),
+             level,
+             full,
              js_bool(s_state.pump_on),
              status_str(),
+             js_bool(s_state.enabled),
              s_state.last_fill_seconds,
              fill_result_str(s_state.last_fill_result),
              s_state.fill_count,
@@ -1105,14 +1195,28 @@ static void ota_confirm_running_app(void)
  * ---------------------------------------------------------------------- */
 static void refresh_state(void)
 {
-    s_state.water_full = is_full();
     s_state.pump_on = s_pump_on;
+
+    if (!s_state.enabled) {
+        /* Do not touch a sensor that may be disconnected for maintenance. */
+        ESP_LOGI(TAG, "Automation disabled: float sensor read skipped");
+        publish_state();
+        return;
+    }
+
+    s_state.water_full = is_full();
     ESP_LOGI(TAG, "Water state: %s", s_state.water_full ? "FULL" : "LOW");
     publish_state();
 }
 
 static void do_fill(const char *reason)
 {
+    if (!s_state.enabled) {
+        ESP_LOGW(TAG, "%s fill refused: automation is disabled", reason);
+        publish_state();
+        return;
+    }
+
 #ifdef CONFIG_WATER_FEEDER_ENABLE_OTA
     if (s_ota_in_progress) {
         ESP_LOGW(TAG, "%s fill ignored: OTA update in progress", reason);
@@ -1134,6 +1238,7 @@ static void do_fill(const char *reason)
     ESP_LOGI(TAG, "Starting %s fill (max %d s)", reason,
              CONFIG_WATER_FEEDER_MAX_FILL_SECONDS);
 
+    s_fill_abort = false;
     s_state.filling = true;
     s_state.pump_on = true;
     pump_on();
@@ -1142,6 +1247,9 @@ static void do_fill(const char *reason)
     int seconds = 0;
     while (!is_full() && seconds < CONFIG_WATER_FEEDER_MAX_FILL_SECONDS) {
         vTaskDelay(fill_time_tick);
+        if (s_fill_abort) {
+            break;
+        }
         seconds++;
         s_state.water_full = is_full();
         ESP_LOGI(TAG, "Filling water %ds (%s)", seconds,
@@ -1149,20 +1257,68 @@ static void do_fill(const char *reason)
         publish_state();
     }
 
+    bool aborted = s_fill_abort;
+    s_fill_abort = false;
+
     pump_off();
     s_state.water_full = is_full();
     s_state.filling = false;
     s_state.pump_on = false;
     s_state.last_fill_seconds = seconds;
     s_state.last_fill_result =
-        s_state.water_full ? FILL_RESULT_FILLED : FILL_RESULT_MAX_TIME;
+        aborted ? FILL_RESULT_ABORTED
+                : (s_state.water_full ? FILL_RESULT_FILLED
+                                      : FILL_RESULT_MAX_TIME);
     s_state.fill_count++;
     s_state.total_fill_seconds += (uint32_t)seconds;
     save_statistics();
 
-    ESP_LOGI(TAG, "%s fill finished after %ds, tank is %s", reason, seconds,
-             s_state.water_full ? "full" : "still low");
+    if (aborted) {
+        /* The emergency button or the disable command already stopped the
+         * pump; consume the pending toggle so it cannot flip the relay back
+         * on. */
+        xEventGroupClearBits(s_events, WF_CMD_PUMP_TOGGLE_BIT);
+        ESP_LOGW(TAG, "%s fill aborted after %ds by user command", reason,
+                 seconds);
+    } else {
+        ESP_LOGI(TAG, "%s fill finished after %ds, tank is %s", reason, seconds,
+                 s_state.water_full ? "full" : "still low");
+    }
     publish_state();
+}
+
+static void set_automation_enabled(bool enabled)
+{
+    if (s_state.enabled == enabled) {
+        publish_state();
+        return;
+    }
+
+    s_state.enabled = enabled;
+    save_enabled();
+
+    if (!enabled) {
+        /* A fill cannot be active here (the feeder task is handling this
+         * command), but cover a pump that is believed to be running. */
+        if (s_pump_on) {
+            pump_off();
+        }
+        s_state.pump_on = false;
+        ESP_LOGW(TAG,
+                 "Automation DISABLED by user: sensor checks and fills stopped "
+                 "until re-enabled (persisted in NVS)");
+        publish_state();
+        return;
+    }
+
+    ESP_LOGI(TAG, "Automation ENABLED by user: resuming normal operation");
+    publish_state();
+
+    /* Run a normal check immediately instead of waiting for the next wakeup. */
+    refresh_state();
+    if (!s_state.water_full) {
+        do_fill("re-enabled");
+    }
 }
 
 /* -------------------------------------------------------------------------
@@ -1248,6 +1404,36 @@ static bool topic_is(const char *topic, int topic_len, const char *expected)
            strncmp(topic, expected, expected_len) == 0;
 }
 
+static bool payload_is_off(const char *data, int data_len)
+{
+    if (data == NULL || data_len <= 0) {
+        return true; /* empty payload = turn off */
+    }
+
+    char value[12];
+    size_t start = 0;
+    size_t end = (size_t)data_len;
+    while (start < end && isspace((unsigned char)data[start])) {
+        start++;
+    }
+    while (end > start && isspace((unsigned char)data[end - 1])) {
+        end--;
+    }
+
+    size_t len = end - start;
+    if (len == 0 || len >= sizeof(value)) {
+        return true;
+    }
+    for (size_t i = 0; i < len; i++) {
+        value[i] = (char)toupper((unsigned char)data[start + i]);
+    }
+    value[len] = '\0';
+
+    return strcmp(value, "OFF") == 0 || strcmp(value, "0") == 0 ||
+           strcmp(value, "FALSE") == 0 || strcmp(value, "DISABLE") == 0 ||
+           strcmp(value, "DISABLED") == 0;
+}
+
 static void handle_command(const char *topic, int topic_len, const char *data,
                            int data_len)
 {
@@ -1266,6 +1452,25 @@ static void handle_command(const char *topic, int topic_len, const char *data,
     } else if (topic_is(topic, topic_len, WF_CMD_PREFIX "restart")) {
         bit = WF_CMD_RESTART_BIT;
         action = "restart";
+    } else if (topic_is(topic, topic_len, WF_CMD_PUMP_TOGGLE_TOPIC)) {
+        /* Interrupt a running fill right away; the feeder task will see the
+         * abort within a second. */
+        ESP_LOGW(TAG, "MQTT command 'pump_toggle' (emergency)");
+        s_fill_abort = true;
+        bit = WF_CMD_PUMP_TOGGLE_BIT;
+        action = "pump_toggle";
+    } else if (topic_is(topic, topic_len, WF_CMD_ENABLED_TOPIC)) {
+        bool off = payload_is_off(data, data_len);
+        ESP_LOGI(TAG, "MQTT command 'enabled' (payload: %.*s)", data_len,
+                 data != NULL ? data : "");
+        if (off) {
+            bit = WF_CMD_DISABLE_BIT;
+            action = "disable";
+            s_fill_abort = true;
+        } else {
+            bit = WF_CMD_ENABLE_BIT;
+            action = "enable";
+        }
     }
 
 #ifdef CONFIG_WATER_FEEDER_ENABLE_OTA
@@ -1337,7 +1542,8 @@ static void publish_discovery(void)
              "\"unique_id\":\"" WF_BASE_TOPIC "_tank_full\","
              "\"default_entity_id\":\"binary_sensor." WF_BASE_TOPIC "_tank_full\","
              "\"state_topic\":\"" WF_STATE_TOPIC "\","
-             "\"value_template\":\"{{ 'ON' if value_json.full else 'OFF' }}\","
+             "\"value_template\":\"{{ 'ON' if value_json.full == true else "
+             "('OFF' if value_json.full == false else 'unknown') }}\","
              "\"icon\":\"mdi:water-check\","
              WF_AVAILABILITY_JSON
              WF_ORIGIN_JSON
@@ -1485,6 +1691,43 @@ static void publish_discovery(void)
              WF_ORIGIN_JSON
              "\"device\":" WF_DEVICE_JSON "}");
     publish_discovery_config("button", "restart", payload);
+
+    /* Button: emergency pump stop.
+     *
+     * The relay is a pulse/latching module, so this sends exactly one relay
+     * pulse. It is intended for a pump that is stuck ON; the firmware records
+     * the pump as OFF afterwards. */
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"Emergency pump stop\","
+             "\"unique_id\":\"" WF_BASE_TOPIC "_emergency_pump_stop\","
+             "\"default_entity_id\":\"button." WF_BASE_TOPIC
+             "_emergency_pump_stop\","
+             "\"command_topic\":\"" WF_CMD_PUMP_TOGGLE_TOPIC "\","
+             "\"payload_press\":\"PRESS\","
+             "\"icon\":\"mdi:water-pump-off\","
+             WF_AVAILABILITY_JSON
+             WF_ORIGIN_JSON
+             "\"device\":" WF_DEVICE_JSON "}");
+    publish_discovery_config("button", "emergency_pump_stop", payload);
+
+    /* Switch: enable/disable automation. The flag is persisted, so the device
+     * stays idle after a reboot until it is switched back on. */
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"Automation\","
+             "\"unique_id\":\"" WF_BASE_TOPIC "_automation\","
+             "\"default_entity_id\":\"switch." WF_BASE_TOPIC "_automation\","
+             "\"state_topic\":\"" WF_STATE_TOPIC "\","
+             "\"value_template\":\"{{ 'ON' if value_json.enabled else 'OFF' }}\","
+             "\"command_topic\":\"" WF_CMD_ENABLED_TOPIC "\","
+             "\"payload_on\":\"ON\","
+             "\"payload_off\":\"OFF\","
+             "\"state_on\":\"ON\","
+             "\"state_off\":\"OFF\","
+             "\"icon\":\"mdi:power\","
+             WF_AVAILABILITY_JSON
+             WF_ORIGIN_JSON
+             "\"device\":" WF_DEVICE_JSON "}");
+    publish_discovery_config("switch", "automation", payload);
 
 #ifdef CONFIG_WATER_FEEDER_ENABLE_OTA
     /* Update entity: shows installed/latest version and starts the install. */
@@ -1662,13 +1905,19 @@ static void water_feeder_task(void *pvParameters)
 
     for (;;) {
         /* Scheduled wakeup: report the level and fill if necessary. */
-        ESP_LOGI(TAG, "Wakeup: checking water level");
-        refresh_state();
+        if (s_state.enabled) {
+            ESP_LOGI(TAG, "Wakeup: checking water level");
+            refresh_state();
 
-        if (!s_state.water_full) {
-            do_fill("automatic");
+            if (!s_state.water_full) {
+                do_fill("automatic");
+            } else {
+                ESP_LOGI(TAG, "Tank is full, no fill needed");
+            }
         } else {
-            ESP_LOGI(TAG, "Tank is full, no fill needed");
+            ESP_LOGI(TAG,
+                     "Wakeup skipped: automation is disabled (sensor is not read)");
+            publish_state();
         }
 
         /* Sleep until the next scheduled check or an MQTT command arrives. */
@@ -1682,9 +1931,25 @@ static void water_feeder_task(void *pvParameters)
 
             if (bits & WF_CMD_RESTART_BIT) {
                 ESP_LOGW(TAG, "Restart requested over MQTT");
+                if (s_pump_on) {
+                    /* A latching relay keeps its state through a reboot. */
+                    pump_off();
+                    s_state.pump_on = false;
+                }
+                publish_state();
                 publish_availability(false);
                 vTaskDelay(pdMS_TO_TICKS(200));
                 esp_restart();
+            }
+            if (bits & WF_CMD_PUMP_TOGGLE_BIT) {
+                pump_emergency_stop();
+                publish_state();
+            }
+            if (bits & WF_CMD_DISABLE_BIT) {
+                set_automation_enabled(false);
+            }
+            if (bits & WF_CMD_ENABLE_BIT) {
+                set_automation_enabled(true);
             }
             if (bits & WF_CMD_RESET_BIT) {
                 reset_statistics();
@@ -1722,6 +1987,12 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(err);
     load_statistics();
+    load_enabled();
+    if (!s_state.enabled) {
+        ESP_LOGW(TAG,
+                 "Automation is DISABLED (persisted); enable it from Home "
+                 "Assistant to resume checks and fills");
+    }
 
 #ifdef CONFIG_WATER_FEEDER_ENABLE_OTA
     load_ota_config();

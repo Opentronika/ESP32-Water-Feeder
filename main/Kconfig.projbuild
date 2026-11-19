@@ -23,6 +23,16 @@ menu "Water Feeder Configuration"
             GPIO that drives the relay input. Do not use input-only pins
             (GPIO 34-39 on the classic ESP32) for the relay.
 
+    config WATER_FEEDER_RELAY_PULSE_MS
+        int "Relay pulse width (ms)"
+        default 80
+        range 10 1000
+        help
+            Length of the pulse that toggles a latching/impulse relay module.
+            Increase it if the relay occasionally misses a pulse and the pump
+            gets stuck on. The default relay drive code in app_main.c expects
+            this pulse/latching style of module.
+
     config WATER_FEEDER_CHECK_INTERVAL_MIN
         int "Automatic check interval (minutes)"
         default 30
